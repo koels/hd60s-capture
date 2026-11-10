@@ -4,8 +4,11 @@
 #include <ImageIO/ImageIO.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 int main(void) {
  assert(!hd_status_frame(0,0,HD_NO_SIGNAL));
+ assert(!hd_slow_link_frame(0,0));
+ { uint8_t *slow=hd_slow_link_frame(1280,720),*plain=hd_status_frame(1280,720,HD_ERROR);assert(slow&&plain);assert(memcmp(slow,plain,1280*720*4));free(slow);free(plain); }
  for(int state=HD_DISCONNECTED;state<=HD_ERROR;state++) {
   unsigned w=1280,h=720;uint8_t *pixels=hd_status_frame(w,h,state);assert(pixels);
   unsigned lit=0;

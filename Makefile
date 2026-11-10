@@ -103,6 +103,9 @@ app: service build/AppIcon.icns app/PluginInstaller.m app/PluginInstaller.h src/
 	@# builds recognisable to each other; the EdDSA signature on each release is
 	@# what actually proves an update came from us.
 	codesign --force --sign - -r='designated => identifier "local.hd60s.capture"' "$(APP)"
+	@# macOS caches an app's icon against the bundle folder's date, which nothing
+	@# above changes. Without this a release keeps showing the previous icon.
+	touch "$(APP)"
 
 .PHONY: bundle
 bundle: plugin app

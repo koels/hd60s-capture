@@ -1,64 +1,45 @@
 /* SPDX-License-Identifier: GPL-2.0-only
- * Renders the app icon into an .iconset directory. The mark is the signal path
- * from DESIGN.md, reduced to its middle: a lead in, the card, a lead out.
+ * Renders the app icon into an .iconset directory. The mark is the S of HD60 S
+ * drawn as one signal trace, with the input lit at its open end. Coordinates are
+ * the 1024 grid of the Figma master.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void rounded(CGContextRef cg,CGRect r,double radius) {
- CGPathRef p=CGPathCreateWithRoundedRect(r,radius,radius,NULL);
- CGContextAddPath(cg,p);CGPathRelease(p);
-}
 static void draw(CGContextRef cg,double s) {
- double inset=s*.09,box=s-inset*2,cx=s/2,cy=s/2;
- CGRect face=CGRectMake(inset,inset,box,box);
- double corner=box*.2237;
- CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+ CGContextScaleCTM(cg,s/1024,s/1024);
+ CGContextTranslateCTM(cg,0,1024);CGContextScaleCTM(cg,1,-1);
+ int tiny=s<=32;
 
- /* Lit from above: a vertical fall from a lighter top, a specular arc clipped to
-  * the top edge, so the tile reads as a solid object rather than a flat swatch. */
- CGContextSaveGState(cg);
- rounded(cg,face,corner);CGContextClip(cg);
- CGFloat body[]={.227,.227,.251,1, .106,.106,.125,1};CGFloat stops[]={0,1};
- CGGradientRef fill=CGGradientCreateWithColorComponents(rgb,body,stops,2);
- if(fill) { CGContextDrawLinearGradient(cg,fill,CGPointMake(0,inset+box),CGPointMake(0,inset),0);CGGradientRelease(fill); }
- else { CGContextSetRGBFillColor(cg,.149,.149,.168,1);CGContextFillRect(cg,face); }
- rounded(cg,CGRectOffset(CGRectInset(face,box*.012,box*.012),0,box*.012),corner);
- CGContextSetLineWidth(cg,fmax(1,box*.02));
- CGContextReplacePathWithStrokedPath(cg);CGContextClip(cg);
- CGFloat spec[]={1,1,1,.34, 1,1,1,0};
- CGGradientRef sheen=CGGradientCreateWithColorComponents(rgb,spec,stops,2);
- if(sheen) { CGContextDrawLinearGradient(cg,sheen,CGPointMake(0,inset+box),CGPointMake(0,inset+box*.52),0);CGGradientRelease(sheen); }
- CGContextRestoreGState(cg);
- CGColorSpaceRelease(rgb);
-
- double stroke=box*.058;if(stroke<1)stroke=1;
- double nw=box*.42,nh=box*.32,radius=box*.08;
- CGContextSetLineCap(cg,kCGLineCapRound);
- CGContextSetLineWidth(cg,stroke);
-
- /* Below 32px the leads collapse into mush, so the card alone carries the mark. */
- if(s>32) {
-  CGContextSetRGBStrokeColor(cg,.847,.847,.875,1);
-  CGContextMoveToPoint(cg,inset+box*.11,cy);CGContextAddLineToPoint(cg,cx-nw/2,cy);
-  CGContextMoveToPoint(cg,cx+nw/2,cy);CGContextAddLineToPoint(cg,inset+box*.89,cy);
-  CGContextStrokePath(cg);
+ CGPathRef tile=CGPathCreateWithRoundedRect(CGRectMake(92,92,840,840),188,188,NULL);
+ CGContextSetRGBFillColor(cg,.082,.090,.102,1);
+ CGContextAddPath(cg,tile);CGContextFillPath(cg);
+ if(!tiny) {
+  CGContextSetRGBStrokeColor(cg,.227,.243,.271,1);CGContextSetLineWidth(cg,3);
+  CGContextAddPath(cg,tile);CGContextStrokePath(cg);
  }
- /* Fill the card before stroking so the leads stop at its edge. */
- CGContextSetRGBFillColor(cg,.149,.149,.168,1);
- rounded(cg,CGRectMake(cx-nw/2,cy-nh/2,nw,nh),radius);CGContextFillPath(cg);
- CGContextSetRGBStrokeColor(cg,1,1,1,1);
- rounded(cg,CGRectMake(cx-nw/2,cy-nh/2,nw,nh),radius);CGContextStrokePath(cg);
+ CGPathRelease(tile);
 
- /* The one accent: the path continues through the card, which is what the card
-  * does. Same weight as the leads so it reads as the same line, not a button. */
- CGContextSetRGBStrokeColor(cg,.910,.639,.239,1);
- CGContextMoveToPoint(cg,cx-nw*.22,cy);CGContextAddLineToPoint(cg,cx+nw*.22,cy);
+ /* Small sizes get a heavier trace: at the design weight the counters stay open
+  * but the strokes go grey. */
+ CGContextSetRGBStrokeColor(cg,.957,.961,.965,1);
+ CGContextSetLineWidth(cg,tiny?108:88);
+ CGContextSetLineCap(cg,kCGLineCapRound);CGContextSetLineJoin(cg,kCGLineJoinRound);
+ CGContextMoveToPoint(cg,566,350);CGContextAddLineToPoint(cg,431,350);
+ CGContextAddArc(cg,431,431,81,-M_PI_2,M_PI_2,1);
+ CGContextAddLineToPoint(cg,593,512);
+ CGContextAddArc(cg,593,593,81,-M_PI_2,M_PI_2,0);
+ CGContextAddLineToPoint(cg,350,674);
  CGContextStrokePath(cg);
+
+ double r=tiny?54:44;
+ CGContextSetRGBFillColor(cg,.949,.663,.231,1);
+ CGContextFillEllipseInRect(cg,CGRectMake(690-r,350-r,2*r,2*r));
 }
 static int emit(const char *dir,const char *name,int pixels) {
  CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();

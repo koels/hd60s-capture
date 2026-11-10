@@ -16,8 +16,37 @@
 
 #define AUDIO_CAPACITY 192000
 #define OVERLAY_IDLE 2.5
-#define SETTINGS_WIDTH 470
+#define SETTINGS_WIDTH 518
 #define SETTINGS_INSET 24
+#define SETTINGS_RAIL 162
+
+/* The palette from the Figma file. Red and green only ever report state. */
+enum { HD_BG=0x0E0F11,HD_PLATE=0x191B1E,HD_PLATE_UP=0x22252A,HD_LINE=0x33373D,HD_TEXT=0xF4F5F6,HD_MUTE=0xAEB3BA,HD_AMBER=0xF2A93B,HD_RED=0xE5484D,HD_REC=0xC7363B,HD_GREEN=0x46C26B };
+static NSColor *hex(unsigned v) { return [NSColor colorWithSRGBRed:(v>>16&255)/255. green:(v>>8&255)/255. blue:(v&255)/255. alpha:1]; }
+
+/* A rack meter: separate lamps read as a level at a glance, where a smooth bar
+ * needs its end hunted for over a moving picture. */
+#define METER_LAMPS 20
+@interface HDMeter : NSView
+@property (nonatomic) double doubleValue;
+@end
+@implementation HDMeter
+- (void)setDoubleValue:(double)value {
+ if(value==_doubleValue) return;
+ _doubleValue=value;self.needsDisplay=YES;self.accessibilityValue=@(value);
+}
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityLevelIndicatorRole; }
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSSize)intrinsicContentSize { return NSMakeSize(METER_LAMPS*6-2,14); }
+- (void)drawRect:(NSRect)dirty {
+ (void)dirty;
+ int lit=(int)ceil(fmin(fmax(self.doubleValue,0),1)*METER_LAMPS);
+ for(int i=0;i<METER_LAMPS;i++) {
+  [(i>=lit?hex(HD_PLATE_UP):i>=18?hex(HD_RED):i>=15?hex(HD_AMBER):hex(HD_MUTE)) setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(i*6,0,4,14) xRadius:1 yRadius:1] fill];
+ }
+}
+@end
 
 @interface CaptureApp : NSObject <NSApplicationDelegate,NSWindowDelegate,SPUUpdaterDelegate> {
 @public
@@ -37,7 +66,8 @@
  hd_mode recordMode,liveMode; BOOL haveLiveMode;
  unsigned sourceScan; // Capture worker only; snapshot with each frame for UI.
 }
-- (void)fitWindowToInput;
+- (void)setBadge:(NSString *)text tint:(NSColor *)tint;
+- (void)setRecordAvailable:(BOOL)available;
 - (void)layoutPicture;
 @property NSWindow *window;
 @property NSView *preview;
@@ -46,7 +76,11 @@
 @property NSString *statusKey;
 @property NSString *shownTitle,*shownDetail;
 @property hd_status shownStatus;
-@property NSView *header;
+@property NSView *topStrip;
+@property NSLayoutConstraint *previewTop,*stripHeightConstraint;
+@property CGFloat stripHeight;
+@property NSView *badgeRow;
+@property NSView *recordGroup;
 @property NSTextField *badge;
 @property NSView *badgeDot;
 @property NSTextField *mode;
@@ -61,13 +95,16 @@
 @property AVAssetWriterInputPixelBufferAdaptor *adaptor;
 @property NSURL *recordingURL;
 @property NSDate *recordingStart;
-@property NSLevelIndicator *meter;
+@property HDMeter *meter,*settingsMeter;
 @property NSTextField *sizeChip,*rateChip,*audioChip;
 @property NSStackView *chips;
-@property NSWindow *settingsWindow;
+@property NSWindow *settingsWindow,*aboutWindow;
+@property NSArray<NSView *> *settingsPanes;
+@property NSArray<NSButton *> *settingsTabs;
 @property NSTextField *peakReadout;
 @property NSTextField *recordingFolderLabel;
-@property NSTextField *captureSummary;
+@property NSTextField *cardValue,*linkValue,*signalValue;
+@property NSView *slowLinkBanner;
 // The mode line has one owner: a note outranks the live or status text until it expires.
 @property NSString *statusHint,*note;
 @property SPUStandardUpdaterController *updater;
@@ -79,7 +116,6 @@
 @property BOOL noteIsError;
 @property NSSlider *gainSlider;
 @property NSTextField *gainReadout;
-@property NSArray<NSLayoutConstraint *> *windowedLayout,*fullScreenLayout;
 @property CIContext *imageContext;
 @property BOOL paused;
 @property (readonly) BOOL overlayPinned;
@@ -107,30 +143,56 @@ static NSString *cardLine(void) {
  int speed=-1,product=hd_device_find(&speed);
  /* The link is whatever the cable, hub and port negotiated, not what the card
   * can do: a USB 2.0 path says so here instead of claiming USB 3. */
- NSString *link=speed<0?@"USB":speed<HD_SPEED_SUPER?@"USB 2.0, too slow":@"USB 3";
- return product>0 && product!=0x76?[NSString stringWithFormat:@"Older revision %04x over %@, untested",product,link]:[NSString stringWithFormat:@"Revision 4 over %@",link];
+ NSString *link=speed<0?@"USB":speed<HD_SPEED_SUPER?@"USB 2.0":@"USB 3";
+ if(product==0) return @"No card on USB";
+ return product>0 && product!=0x76?[NSString stringWithFormat:@"Older revision %04x · %@, untested",product,link]:[NSString stringWithFormat:@"Rev 4 · %@",link];
 }
 /* Below SuperSpeed the card enumerates and then starves, so say which part of
  * the chain is wrong rather than connecting forever. nil when the link is fine. */
 static NSString *slowLinkDetail(void) { return hd_slow_link()?@HD_SLOW_LINK_DETAIL:nil; }
-/* One fact in a soft container. Returns the field; its superview is the chip. */
-static NSTextField *chip(NSString *text) {
- NSTextField *value=label(text,11,NSFontWeightMedium,[NSColor colorWithWhite:1 alpha:.82]);
- value.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
- NSStackView *box=[NSStackView stackViewWithViews:@[value]];
- box.edgeInsets=NSEdgeInsetsMake(3,8,3,8);box.wantsLayer=YES;
- box.layer.cornerRadius=6;box.layer.backgroundColor=[NSColor colorWithWhite:1 alpha:.06].CGColor;
+/* One fact in the state bar. Hairlines between facts rather than a box around
+ * each, because the bar is already the container. */
+static NSTextField *fact(void) {
+ NSTextField *value=label(@"",12,NSFontWeightMedium,NSColor.whiteColor);
+ value.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];value.lineBreakMode=NSLineBreakByClipping;
  return value;
+}
+static NSView *hairline(void) {
+ NSView *line=[[NSView alloc] init];line.wantsLayer=YES;line.layer.backgroundColor=[NSColor colorWithWhite:1 alpha:.2].CGColor;
+ [line.widthAnchor constraintEqualToConstant:1].active=YES;[line.heightAnchor constraintEqualToConstant:14].active=YES;
+ return line;
+}
+/* The control module is a solid plate: its controls have to read the same over
+ * any frame of video, which glass cannot promise. */
+static NSView *plate(NSView *content,CGFloat radius) {
+ NSView *bar=[[NSView alloc] init];
+ bar.wantsLayer=YES;bar.layer.backgroundColor=hex(HD_PLATE).CGColor;bar.layer.cornerRadius=radius;
+ bar.layer.borderColor=hex(HD_LINE).CGColor;bar.layer.borderWidth=1;
+ content.translatesAutoresizingMaskIntoConstraints=NO;[bar addSubview:content];
+ [NSLayoutConstraint activateConstraints:@[[content.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],[content.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],[content.topAnchor constraintEqualToAnchor:bar.topAnchor],[content.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor]]];
+ return bar;
+}
+/* The mark without its tile, for sitting directly on the top strip. */
+static NSImage *markImage(CGFloat size) {
+ return [NSImage imageWithSize:NSMakeSize(size,size) flipped:YES drawingHandler:^BOOL(NSRect rect) {
+  (void)rect;CGFloat k=size/1024;
+  NSBezierPath *trace=[NSBezierPath bezierPath];
+  trace.lineWidth=88*k;trace.lineCapStyle=NSLineCapStyleRound;trace.lineJoinStyle=NSLineJoinStyleRound;
+  [trace moveToPoint:NSMakePoint(566*k,350*k)];[trace lineToPoint:NSMakePoint(431*k,350*k)];
+  [trace appendBezierPathWithArcWithCenter:NSMakePoint(431*k,431*k) radius:81*k startAngle:-90 endAngle:90 clockwise:YES];
+  [trace lineToPoint:NSMakePoint(593*k,512*k)];
+  [trace appendBezierPathWithArcWithCenter:NSMakePoint(593*k,593*k) radius:81*k startAngle:-90 endAngle:90 clockwise:NO];
+  [trace lineToPoint:NSMakePoint(350*k,674*k)];
+  [hex(HD_TEXT) setStroke];[trace stroke];
+  [hex(HD_AMBER) setFill];[[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(646*k,306*k,88*k,88*k)] fill];
+  return YES;
+ }];
 }
 static NSButton *iconButton(NSString *symbol,NSString *tip,id target,SEL action) {
  NSButton *b=[NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip]?:[NSImage new] target:target action:action];
- b.bezelStyle=NSBezelStyleRegularSquare;b.bordered=NO;b.imageScaling=NSImageScaleProportionallyDown;b.contentTintColor=NSColor.whiteColor;b.toolTip=tip;
- // Lifts the glyph off the glass so it reads at any brightness behind the bar.
- b.wantsLayer=YES;
- NSShadow *depth=[[NSShadow alloc] init];
- depth.shadowColor=[NSColor colorWithWhite:0 alpha:.55];depth.shadowOffset=NSMakeSize(0,-1);depth.shadowBlurRadius=3;
- b.shadow=depth;
- [b.widthAnchor constraintEqualToConstant:30].active=YES;[b.heightAnchor constraintEqualToConstant:26].active=YES;
+ b.bezelStyle=NSBezelStyleRegularSquare;b.bordered=NO;b.imageScaling=NSImageScaleProportionallyDown;b.contentTintColor=hex(HD_TEXT);b.toolTip=tip;
+ b.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightMedium];
+ [b.widthAnchor constraintEqualToConstant:34].active=YES;[b.heightAnchor constraintEqualToConstant:34].active=YES;
  return b;
 }
 static void setSymbol(NSButton *button,NSString *symbol,NSString *tip) {
@@ -184,20 +246,18 @@ static void captureVideo(void *ctx,const uint8_t *bytes,const hd_mode *mode,uint
   CGImageRef rendered=[app.imageContext createCGImage:image fromRect:CGRectMake(0,0,mode->width,mode->height)];
   CVPixelBufferRelease(pixel);
   if(!rendered) { atomic_store(&app->framePending,false);return; }
-  NSString *scan=app->sourceScan==2?@"Interlaced":app->sourceScan==1?@"Progressive":@"Scan unknown";
-  NSString *size=[NSString stringWithFormat:@"%u × %u · %@",mode->width,mode->height,scan];
+  NSString *scan=app->sourceScan==2?@"i":app->sourceScan==1?@"p":@"";
+  NSString *size=[NSString stringWithFormat:@"%u × %u%@",mode->width,mode->height,scan];
   NSString *rate=[NSString stringWithFormat:@"%.2f %@",mode->rate/(mode->fractional?1.001:1),app->sourceScan==2?@"fields/s":@"fps"];
-  NSString *sound=mode->audio_rate?[NSString stringWithFormat:@"%u kHz stereo",mode->audio_rate/1000]:@"no audio";
+  NSString *sound=mode->audio_rate?[NSString stringWithFormat:@"%u kHz",mode->audio_rate/1000]:@"No audio";
   hd_mode current=*mode;
   uint64_t generation=atomic_load(&app->session);
   dispatch_async(dispatch_get_main_queue(),^{
    if(!app.closing && generation==atomic_load(&app->session) && !atomic_load(&app->stop)) {
-    BOOL geometryChanged=!app->haveLiveMode || app->liveMode.width!=current.width || app->liveMode.height!=current.height;
     app->liveMode=current;app->haveLiveMode=YES;
-    if(geometryChanged) [app fitWindowToInput];
     [app layoutPicture];
     app.picture.contents=(__bridge id)rendered;app.placeholder.hidden=YES;app.statusKey=nil;
-    app.badge.stringValue=@"Live";app.badge.textColor=NSColor.whiteColor;app.badgeDot.layer.backgroundColor=NSColor.systemGreenColor.CGColor;
+    if(!atomic_load(&app->recording)) [app setBadge:@"Live" tint:hex(HD_GREEN)];[app setRecordAvailable:YES];
     app.sizeChip.stringValue=size;app.rateChip.stringValue=rate;app.audioChip.stringValue=sound;app.chips.hidden=NO;
     app.statusHint=cardLine();app.lastFrame=[NSDate date];
    }
@@ -233,62 +293,23 @@ static void *captureWorker(void *ctx) {
  pthread_mutex_init(&audioLock,NULL);pthread_mutex_init(&writerLock,NULL);
  self.imageContext=[CIContext contextWithOptions:@{kCIContextWorkingColorSpace:[NSNull null]}];
 
- self.window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1100,740) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+ self.window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1120,662) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
  self.window.collectionBehavior=NSWindowCollectionBehaviorFullScreenPrimary;
- self.window.title=@"HD60 S Capture";self.window.minSize=NSMakeSize(720,520);self.window.delegate=self;
+ self.window.title=@"HD60 S Capture";self.window.minSize=NSMakeSize(640,360);self.window.delegate=self;
  self.window.titlebarAppearsTransparent=YES;self.window.titleVisibility=NSWindowTitleHidden;
  self.window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
  self.window.acceptsMouseMovedEvents=YES;
- NSView *root=self.window.contentView;root.wantsLayer=YES;root.layer.backgroundColor=[NSColor colorWithSRGBRed:.071 green:.071 blue:.078 alpha:1].CGColor;
-
- // Header: the card's identity on the left, what it is doing on the right.
- // Hidden in full screen, where the picture is the whole point.
- self.header=[[NSView alloc] init];
- NSImageView *mark=[NSImageView imageViewWithImage:[NSImage imageNamed:NSImageNameApplicationIcon]?:[NSImage new]];
- mark.imageScaling=NSImageScaleProportionallyUpOrDown;
- [mark.widthAnchor constraintEqualToConstant:32].active=YES;[mark.heightAnchor constraintEqualToConstant:32].active=YES;
- NSTextField *heading=label(@"HD60 S Capture",16,NSFontWeightSemibold,NSColor.whiteColor);
- self.mode=label(cardLine(),11,NSFontWeightRegular,NSColor.secondaryLabelColor);
- self.mode.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
- NSStackView *titles=[NSStackView stackViewWithViews:@[heading,self.mode]];
- titles.orientation=NSUserInterfaceLayoutOrientationVertical;titles.alignment=NSLayoutAttributeLeading;titles.spacing=2;
- NSStackView *identity=[NSStackView stackViewWithViews:@[mark,titles]];identity.spacing=11;identity.alignment=NSLayoutAttributeCenterY;
-
- self.badgeDot=[[NSView alloc] init];self.badgeDot.wantsLayer=YES;self.badgeDot.layer.cornerRadius=3.5;self.badgeDot.layer.backgroundColor=NSColor.systemOrangeColor.CGColor;
- [self.badgeDot.widthAnchor constraintEqualToConstant:7].active=YES;[self.badgeDot.heightAnchor constraintEqualToConstant:7].active=YES;
- self.badge=label(@"Connecting",11,NSFontWeightSemibold,NSColor.whiteColor);
- NSStackView *badgeRow=[NSStackView stackViewWithViews:@[self.badgeDot,self.badge]];badgeRow.spacing=6;badgeRow.alignment=NSLayoutAttributeCenterY;
- badgeRow.edgeInsets=NSEdgeInsetsMake(4,9,4,11);badgeRow.wantsLayer=YES;badgeRow.layer.cornerRadius=9;badgeRow.layer.backgroundColor=[NSColor colorWithWhite:1 alpha:.08].CGColor;
-
- // The input's facts, one per chip. Separate chips because they are separate
- // facts: resolution can change while the audio rate holds, and a single
- // run-together line hides that.
- self.sizeChip=chip(@"");self.rateChip=chip(@"");self.audioChip=chip(@"");
- self.chips=[NSStackView stackViewWithViews:@[self.sizeChip.superview,self.rateChip.superview,self.audioChip.superview]];
- self.chips.spacing=6;self.chips.alignment=NSLayoutAttributeCenterY;self.chips.hidden=YES;
- NSStackView *state=[NSStackView stackViewWithViews:@[badgeRow,self.chips]];
- state.orientation=NSUserInterfaceLayoutOrientationVertical;state.alignment=NSLayoutAttributeTrailing;state.spacing=7;
-
- for(NSView *v in @[identity,state]) { [self.header addSubview:v];v.translatesAutoresizingMaskIntoConstraints=NO; }
- // The header is given its height outright. Deriving it from the two stacks
- // leaves it free to grow, because nothing underneath insists the picture keep
- // any height, and the picture then collapses to a line.
- [NSLayoutConstraint activateConstraints:@[
-  [self.header.heightAnchor constraintEqualToConstant:56],
-  [identity.leadingAnchor constraintEqualToAnchor:self.header.leadingAnchor],
-  [identity.centerYAnchor constraintEqualToAnchor:self.header.centerYAnchor],
-  [state.trailingAnchor constraintEqualToAnchor:self.header.trailingAnchor],
-  [state.centerYAnchor constraintEqualToAnchor:self.header.centerYAnchor],
-  [state.leadingAnchor constraintGreaterThanOrEqualToAnchor:identity.trailingAnchor constant:20]]];
+ // The picture is the whole window, so there is no title bar left to hold.
+ self.window.movableByWindowBackground=YES;
+ NSView *root=self.window.contentView;root.wantsLayer=YES;root.layer.backgroundColor=hex(HD_BG).CGColor;
 
  // Preview surface.
  self.preview=[[NSView alloc] init];self.preview.wantsLayer=YES;
- self.preview.layer.backgroundColor=[NSColor colorWithSRGBRed:.071 green:.071 blue:.078 alpha:1].CGColor;self.preview.layer.cornerRadius=12;self.preview.layer.masksToBounds=YES;
- self.preview.layer.borderWidth=1;self.preview.layer.borderColor=[NSColor colorWithWhite:1 alpha:.08].CGColor;
+ self.preview.layer.backgroundColor=hex(HD_BG).CGColor;self.preview.layer.masksToBounds=YES;
  self.picture=[CALayer layer];self.picture.actions=@{@"contents":[NSNull null],@"bounds":[NSNull null],@"position":[NSNull null]};
  self.picture.contentsGravity=kCAGravityResizeAspect;[self.preview.layer addSublayer:self.picture];
  [self.preview addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved|NSTrackingMouseEnteredAndExited|NSTrackingActiveAlways|NSTrackingInVisibleRect owner:self userInfo:nil]];
- NSClickGestureRecognizer *doubleClick=[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(toggleFullScreen:)];
+ NSClickGestureRecognizer *doubleClick=[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(fillScreen:)];
  doubleClick.numberOfClicksRequired=2;[self.preview addGestureRecognizer:doubleClick];
 
  // Status placeholder: the same signal-chain frame the OBS source draws.
@@ -298,43 +319,32 @@ static void *captureWorker(void *ctx) {
  [NSLayoutConstraint activateConstraints:@[[self.placeholder.leadingAnchor constraintEqualToAnchor:self.preview.leadingAnchor],[self.placeholder.trailingAnchor constraintEqualToAnchor:self.preview.trailingAnchor],[self.placeholder.topAnchor constraintEqualToAnchor:self.preview.topAnchor],[self.placeholder.bottomAnchor constraintEqualToAnchor:self.preview.bottomAnchor]]];
 
  // Floating control bar over the video.
- self.recordButton=iconButton(@"record.circle",@"Record",self,@selector(toggleRecording:));
- self.elapsed=label(@"00:00",12,NSFontWeightMedium,NSColor.whiteColor);
- self.elapsed.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
- [self.elapsed.widthAnchor constraintGreaterThanOrEqualToConstant:40].active=YES;self.elapsed.hidden=YES;
+ self.recordButton=iconButton(@"circle.fill",@"Record",self,@selector(toggleRecording:));
+ self.recordButton.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular];
+ self.elapsed=label(@"Record",13,NSFontWeightSemibold,hex(HD_TEXT));
+ self.elapsed.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
+ // Record and its clock share a shape, which turns red while a movie is being
+ // written. It is the one thing on the module that must be seen at a glance.
+ NSStackView *recordGroup=[NSStackView stackViewWithViews:@[self.recordButton,self.elapsed]];
+ recordGroup.spacing=0;recordGroup.alignment=NSLayoutAttributeCenterY;recordGroup.wantsLayer=YES;recordGroup.layer.cornerRadius=6;
+ recordGroup.layer.backgroundColor=hex(HD_PLATE_UP).CGColor;recordGroup.edgeInsets=NSEdgeInsetsMake(0,2,0,12);
+ [recordGroup addGestureRecognizer:[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(recordGroupClicked:)]];
+ self.recordGroup=recordGroup;
  self.pauseButton=iconButton(@"pause.fill",@"Pause capture",self,@selector(toggleCapture:));
  self.audioButton=iconButton(atomic_load(&monitor)?@"speaker.wave.2.fill":@"speaker.slash.fill",@"Play capture audio",self,@selector(toggleAudio:));
- self.meter=[[NSLevelIndicator alloc] init];self.meter.levelIndicatorStyle=NSLevelIndicatorStyleContinuousCapacity;
- self.meter.minValue=0;self.meter.maxValue=1;self.meter.warningValue=.75;self.meter.criticalValue=.95;self.meter.doubleValue=0;
- self.meter.toolTip=@"Input peak level (before gain)";
- [self.meter.widthAnchor constraintEqualToConstant:96].active=YES;
+ self.meter=[[HDMeter alloc] init];self.meter.toolTip=@"Input peak level (before gain)";self.meter.accessibilityLabel=@"Input peak level";
  NSButton *gear=iconButton(@"slider.horizontal.3",@"Capture settings",self,@selector(showSettings:));
  self.fullScreenButton=iconButton(@"arrow.up.left.and.arrow.down.right",@"Full screen",self,@selector(toggleFullScreen:));
  NSBox *divider=[[NSBox alloc] init],*divider2=[[NSBox alloc] init];
  for(NSBox *line in @[divider,divider2]) { line.boxType=NSBoxSeparator;[line.heightAnchor constraintEqualToConstant:18].active=YES; }
- NSStackView *controls=[NSStackView stackViewWithViews:@[self.recordButton,self.elapsed,divider,self.pauseButton,self.audioButton,self.meter,divider2,gear,self.fullScreenButton]];
- controls.spacing=6;controls.alignment=NSLayoutAttributeCenterY;controls.edgeInsets=NSEdgeInsetsMake(8,12,8,12);
+ NSStackView *controls=[NSStackView stackViewWithViews:@[recordGroup,divider,self.pauseButton,self.audioButton,self.meter,divider2,gear,self.fullScreenButton]];
+ controls.spacing=4;controls.alignment=NSLayoutAttributeCenterY;controls.edgeInsets=NSEdgeInsetsMake(8,8,8,8);
  // Three groups, spaced apart: what is being saved, what is playing, how it is shown.
- [controls setCustomSpacing:10 afterView:self.elapsed];[controls setCustomSpacing:10 afterView:divider];
+ [controls setCustomSpacing:10 afterView:recordGroup];[controls setCustomSpacing:10 afterView:divider];
  [controls setCustomSpacing:10 afterView:self.meter];[controls setCustomSpacing:10 afterView:divider2];
- controls.translatesAutoresizingMaskIntoConstraints=NO;
- if(@available(macOS 26.0,*)) {
-  NSGlassEffectView *glass=[[NSGlassEffectView alloc] init];
-  glass.cornerRadius=18;glass.style=NSGlassEffectViewStyleRegular;
-  if(@available(macOS 27.0,*)) glass.effectIsInteractive=YES;
-  glass.contentView=controls;
-  self.overlay=glass;
- } else {
-  NSVisualEffectView *fallback=[[NSVisualEffectView alloc] init];
-  fallback.material=NSVisualEffectMaterialHUDWindow;fallback.blendingMode=NSVisualEffectBlendingModeWithinWindow;
-  fallback.state=NSVisualEffectStateActive;fallback.wantsLayer=YES;
-  fallback.layer.cornerRadius=18;fallback.layer.masksToBounds=YES;
-  [fallback addSubview:controls];
-  self.overlay=fallback;
- }
- [NSLayoutConstraint activateConstraints:@[[controls.leadingAnchor constraintEqualToAnchor:self.overlay.leadingAnchor],[controls.trailingAnchor constraintEqualToAnchor:self.overlay.trailingAnchor],[controls.topAnchor constraintEqualToAnchor:self.overlay.topAnchor],[controls.bottomAnchor constraintEqualToAnchor:self.overlay.bottomAnchor]]];
+ self.overlay=plate(controls,10);
  [self.preview addSubview:self.overlay];self.overlay.translatesAutoresizingMaskIntoConstraints=NO;
- [NSLayoutConstraint activateConstraints:@[[self.overlay.centerXAnchor constraintEqualToAnchor:self.preview.centerXAnchor],[self.overlay.bottomAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:-18]]];
+ [NSLayoutConstraint activateConstraints:@[[self.overlay.centerXAnchor constraintEqualToAnchor:self.preview.centerXAnchor],[self.overlay.bottomAnchor constraintEqualToAnchor:self.preview.bottomAnchor constant:-20]]];
 
  // A rebuilt app on disk keeps running as the old one until it is relaunched,
  // which is how an old binary quietly kept serving after an update. Say so in
@@ -345,23 +355,57 @@ static void *captureWorker(void *ctx) {
  NSStackView *updateRow=[NSStackView stackViewWithViews:@[self.updateLabel,relaunch]];
  updateRow.spacing=12;updateRow.alignment=NSLayoutAttributeCenterY;
  updateRow.edgeInsets=NSEdgeInsetsMake(8,14,8,10);
- updateRow.wantsLayer=YES;updateRow.layer.cornerRadius=10;
- updateRow.layer.backgroundColor=[NSColor colorWithSRGBRed:.91 green:.64 blue:.24 alpha:.92].CGColor;
+ updateRow.wantsLayer=YES;updateRow.layer.cornerRadius=6;
+ updateRow.layer.backgroundColor=hex(HD_AMBER).CGColor;
  self.updateLabel.textColor=[NSColor colorWithWhite:.08 alpha:1];
  self.updateBar=updateRow;self.updateBar.hidden=YES;
  [self.preview addSubview:self.updateBar];self.updateBar.translatesAutoresizingMaskIntoConstraints=NO;
- [NSLayoutConstraint activateConstraints:@[[self.updateBar.centerXAnchor constraintEqualToAnchor:self.preview.centerXAnchor],[self.updateBar.topAnchor constraintEqualToAnchor:self.preview.topAnchor constant:16]]];
+ [NSLayoutConstraint activateConstraints:@[[self.updateBar.centerXAnchor constraintEqualToAnchor:self.preview.centerXAnchor],[self.updateBar.topAnchor constraintEqualToAnchor:self.preview.topAnchor constant:15]]];
 
- for(NSView *v in @[self.header,self.preview]) { [root addSubview:v];v.translatesAutoresizingMaskIntoConstraints=NO; }
- self.windowedLayout=@[
-  [self.header.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20],[self.header.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20],
-  [self.header.topAnchor constraintEqualToAnchor:root.topAnchor constant:26],
-  [self.preview.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:18],[self.preview.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-18],
-  [self.preview.topAnchor constraintEqualToAnchor:self.header.bottomAnchor constant:14],[self.preview.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-18]];
- self.fullScreenLayout=@[
-  [self.preview.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],[self.preview.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-  [self.preview.topAnchor constraintEqualToAnchor:root.topAnchor],[self.preview.bottomAnchor constraintEqualToAnchor:root.bottomAnchor]];
- [NSLayoutConstraint activateConstraints:self.windowedLayout];
+ // Top strip: the card's identity on the left, clear of the window buttons, and
+ // what it is doing on the right. Hidden in full screen, where only the picture matters.
+ NSImageView *mark=[NSImageView imageViewWithImage:markImage(20)];
+ [mark.widthAnchor constraintEqualToConstant:20].active=YES;[mark.heightAnchor constraintEqualToConstant:20].active=YES;
+ NSTextField *heading=label(@"HD60 S Capture",13,NSFontWeightSemibold,hex(HD_TEXT));heading.lineBreakMode=NSLineBreakByClipping;
+ [heading setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+ self.mode=label(cardLine(),12,NSFontWeightRegular,hex(HD_MUTE));
+ self.mode.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];self.mode.lineBreakMode=NSLineBreakByTruncatingMiddle;
+ [self.mode setContentCompressionResistancePriority:500 forOrientation:NSLayoutConstraintOrientationHorizontal];
+ NSStackView *identity=[NSStackView stackViewWithViews:@[mark,heading,self.mode]];
+ identity.spacing=8;identity.alignment=NSLayoutAttributeCenterY;
+
+ self.badgeDot=[[NSView alloc] init];self.badgeDot.wantsLayer=YES;self.badgeDot.layer.cornerRadius=4;
+ [self.badgeDot.widthAnchor constraintEqualToConstant:8].active=YES;[self.badgeDot.heightAnchor constraintEqualToConstant:8].active=YES;
+ self.badge=label(@"Connecting",12,NSFontWeightSemibold,hex(HD_TEXT));self.badge.lineBreakMode=NSLineBreakByClipping;
+ NSStackView *badgeRow=[NSStackView stackViewWithViews:@[self.badgeDot,self.badge]];badgeRow.spacing=8;badgeRow.alignment=NSLayoutAttributeCenterY;
+ self.badgeRow=badgeRow;
+ self.topStrip=[[NSView alloc] init];self.topStrip.wantsLayer=YES;self.topStrip.layer.backgroundColor=hex(HD_BG).CGColor;
+ // The strip covers the real title bar, so it answers for the title bar's double-click.
+ NSClickGestureRecognizer *stripClick=[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(fillScreen:)];
+ stripClick.numberOfClicksRequired=2;[self.topStrip addGestureRecognizer:stripClick];
+ [self setBadge:@"Connecting" tint:hex(HD_MUTE)];
+
+ // The input's facts apart, because they change apart: resolution can change
+ // while the audio rate holds, and a single run-together line hides that.
+ self.sizeChip=fact();self.rateChip=fact();self.audioChip=fact();
+ self.chips=[NSStackView stackViewWithViews:@[self.sizeChip,hairline(),self.rateChip,hairline(),self.audioChip]];
+ self.chips.spacing=9;self.chips.alignment=NSLayoutAttributeCenterY;self.chips.hidden=YES;
+ NSStackView *state=[NSStackView stackViewWithViews:@[self.chips,badgeRow]];
+ state.spacing=12;state.alignment=NSLayoutAttributeCenterY;
+
+ for(NSView *v in @[identity,state]) { [self.topStrip addSubview:v];v.translatesAutoresizingMaskIntoConstraints=NO; }
+ for(NSView *v in @[self.preview,self.topStrip]) { [root addSubview:v];v.translatesAutoresizingMaskIntoConstraints=NO; }
+ // The picture starts under the strip, so nothing ever covers the top of the game.
+ self.stripHeight=32;
+ self.previewTop=[self.preview.topAnchor constraintEqualToAnchor:root.topAnchor constant:self.stripHeight];
+ self.stripHeightConstraint=[self.topStrip.heightAnchor constraintEqualToConstant:self.stripHeight];
+ [NSLayoutConstraint activateConstraints:@[
+  self.previewTop,self.stripHeightConstraint,[self.preview.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],[self.preview.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],[self.preview.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+  [self.topStrip.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],[self.topStrip.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],[self.topStrip.topAnchor constraintEqualToAnchor:root.topAnchor],
+  [identity.leadingAnchor constraintEqualToAnchor:self.topStrip.leadingAnchor constant:84],[identity.centerYAnchor constraintEqualToAnchor:self.topStrip.centerYAnchor],
+  [state.trailingAnchor constraintEqualToAnchor:self.topStrip.trailingAnchor constant:-14],[state.centerYAnchor constraintEqualToAnchor:self.topStrip.centerYAnchor],
+  [state.leadingAnchor constraintGreaterThanOrEqualToAnchor:identity.trailingAnchor constant:12]]];
+ [self setRecordAvailable:NO];
 
  self.launchVersion=[self versionOnDisk];
  // Started only with a feed to check. Sparkle logs an error and schedules
@@ -374,6 +418,13 @@ static void *captureWorker(void *ctx) {
  [self buildMenu];
  [self applyFit:(int)[defaults integerForKey:@"previewFit"]];
  [self.window center];[self.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
+ // The window buttons move between macOS versions, so the strip is sized from
+ // where they really are: its text then shares their centre line.
+ NSButton *close=[self.window standardWindowButton:NSWindowCloseButton];
+ if(close) {
+  CGFloat centre=self.window.frame.size.height-NSMidY([close convertRect:close.bounds toView:nil]);
+  self.stripHeight=round(2*centre);self.previewTop.constant=self.stripHeight;self.stripHeightConstraint.constant=self.stripHeight;
+ }
  self.watchdog=[NSTimer scheduledTimerWithTimeInterval:.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
  self.meterTimer=[NSTimer scheduledTimerWithTimeInterval:1/20.0 target:self selector:@selector(meterTick:) userInfo:nil repeats:YES];
  [self startCapture];
@@ -384,6 +435,46 @@ static void *captureWorker(void *ctx) {
   if(!self.closing) HDSyncOBSPlugin(self.window,NO);
  });
 }
+- (void)setBadge:(NSString *)text tint:(NSColor *)tint {
+ self.badge.stringValue=text;self.badgeDot.layer.backgroundColor=tint.CGColor;
+}
+/* Recording needs a picture. Off, not hidden, so the module keeps its shape. */
+- (void)setRecordAvailable:(BOOL)available {
+ BOOL rec=atomic_load(&recording),on=available||rec;
+ self.recordButton.enabled=on;
+ self.recordButton.contentTintColor=rec?NSColor.whiteColor:on?hex(HD_RED):hex(HD_MUTE);
+ self.elapsed.textColor=rec?NSColor.whiteColor:on?hex(HD_TEXT):hex(HD_MUTE);
+}
+- (void)recordGroupClicked:(NSClickGestureRecognizer *)click { (void)click;if(self.recordButton.enabled) [self toggleRecording:nil]; }
+- (void)openSource:(id)sender { (void)sender;[NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/koels/hd60s-capture"]]; }
+- (void)showAbout:(id)sender {
+ (void)sender;
+ if(!self.aboutWindow) {
+  NSWindow *window=[[HDSettingsWindow alloc] initWithContentRect:NSMakeRect(0,0,520,320) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+  window.titlebarAppearsTransparent=YES;window.titleVisibility=NSWindowTitleHidden;window.title=@"About HD60 S Capture";window.releasedWhenClosed=NO;
+  window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];window.movableByWindowBackground=YES;
+  NSView *root=window.contentView;root.wantsLayer=YES;root.layer.backgroundColor=hex(HD_BG).CGColor;
+  NSImageView *icon=[NSImageView imageViewWithImage:NSApp.applicationIconImage];icon.imageScaling=NSImageScaleProportionallyUpOrDown;
+  NSTextField *name=label(@"HD60 S Capture",26,NSFontWeightBold,hex(HD_TEXT));
+  NSTextField *version=label([NSString stringWithFormat:@"Version %@",self.launchVersion?:@"unknown"],13,NSFontWeightMedium,hex(HD_MUTE));
+  NSTextField *what=label(@"Talks to the Elgato HD60 S directly over USB, with no kernel extension and no Elgato software.",13,NSFontWeightRegular,hex(HD_TEXT));
+  NSTextField *legal=label(@"Independent project under GPL-2.0. Not made or endorsed by Elgato.",12,NSFontWeightRegular,hex(HD_MUTE));
+  what.preferredMaxLayoutWidth=legal.preferredMaxLayoutWidth=290;
+  NSButton *update=[NSButton buttonWithTitle:@"Check for Updates" target:self action:@selector(checkForUpdates:)];
+  NSButton *source=[NSButton buttonWithTitle:@"Source Code" target:self action:@selector(openSource:)];
+  NSStackView *buttons=[NSStackView stackViewWithViews:@[update,source]];buttons.spacing=8;
+  NSStackView *column=[NSStackView stackViewWithViews:@[name,version,what,legal,buttons]];
+  column.orientation=NSUserInterfaceLayoutOrientationVertical;column.alignment=NSLayoutAttributeLeading;column.spacing=4;
+  [column setCustomSpacing:14 afterView:version];[column setCustomSpacing:10 afterView:what];[column setCustomSpacing:18 afterView:legal];
+  for(NSView *v in @[icon,column]) { [root addSubview:v];v.translatesAutoresizingMaskIntoConstraints=NO; }
+  [NSLayoutConstraint activateConstraints:@[
+   [icon.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:26],[icon.centerYAnchor constraintEqualToAnchor:root.centerYAnchor constant:10],[icon.widthAnchor constraintEqualToConstant:148],[icon.heightAnchor constraintEqualToConstant:148],
+   [column.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:196],[column.trailingAnchor constraintLessThanOrEqualToAnchor:root.trailingAnchor constant:-30],[column.centerYAnchor constraintEqualToAnchor:root.centerYAnchor constant:10]]];
+  [window center];
+  self.aboutWindow=window;
+ }
+ [self.aboutWindow makeKeyAndOrderFront:nil];
+}
 - (void)buildMenu {
  NSMenu *menu=[[NSMenu alloc] init];
  NSMenuItem *appItem=[[NSMenuItem alloc] init];[menu addItem:appItem];
@@ -392,12 +483,15 @@ static void *captureWorker(void *ctx) {
  updates.target=self;[appMenu addItem:updates];
  NSMenuItem *settings=[[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(showSettings:) keyEquivalent:@","];settings.target=self;[appMenu insertItem:settings atIndex:0];
  [appMenu insertItem:[NSMenuItem separatorItem] atIndex:1];
+ NSMenuItem *about=[[NSMenuItem alloc] initWithTitle:@"About HD60 S Capture" action:@selector(showAbout:) keyEquivalent:@""];about.target=self;[appMenu insertItem:about atIndex:0];
+ [appMenu insertItem:[NSMenuItem separatorItem] atIndex:1];
  [appMenu addItem:[NSMenuItem separatorItem]];
  [appMenu addItemWithTitle:@"Quit HD60 S Capture" action:@selector(terminate:) keyEquivalent:@"q"];appItem.submenu=appMenu;
  NSMenuItem *viewItem=[NSMenuItem new];[menu addItem:viewItem];
  NSMenu *viewMenu=[[NSMenu alloc] initWithTitle:@"View"];viewItem.title=@"View";viewItem.submenu=viewMenu;
  NSMenuItem *full=[[NSMenuItem alloc] initWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
  full.target=self;full.keyEquivalentModifierMask=NSEventModifierFlagControl|NSEventModifierFlagCommand;[viewMenu addItem:full];
+ NSMenuItem *fill=[[NSMenuItem alloc] initWithTitle:@"Fill Screen" action:@selector(fillScreen:) keyEquivalent:@""];fill.target=self;[viewMenu addItem:fill];
  NSMenuItem *pause=[[NSMenuItem alloc] initWithTitle:@"Pause Capture" action:@selector(toggleCapture:) keyEquivalent:@" "];pause.target=self;pause.keyEquivalentModifierMask=0;[viewMenu addItem:pause];
  [viewMenu addItem:[NSMenuItem separatorItem]];
  NSMenuItem *record=[[NSMenuItem alloc] initWithTitle:@"Start Recording" action:@selector(toggleRecording:) keyEquivalent:@"r"];record.target=self;[viewMenu addItem:record];
@@ -433,7 +527,7 @@ static void *captureWorker(void *ctx) {
 }
 - (void)aspectChanged:(NSSegmentedControl *)sender {
  [[NSUserDefaults standardUserDefaults] setInteger:sender.selectedSegment forKey:@"displayAspect"];
- [self fitWindowToInput];[self layoutPicture];
+ [self layoutPicture];
 }
 - (void)fitChanged:(NSSegmentedControl *)sender { [self applyFit:(int)sender.selectedSegment]; }
 - (void)gainChanged:(NSSlider *)sender {
@@ -473,24 +567,48 @@ static void *captureWorker(void *ctx) {
 }
 - (void)addSourceToOBS:(id)sender { (void)sender;HDSyncOBSPlugin(self.settingsWindow?:self.window,YES); }
 - (void)refreshCaptureSummary {
- if(!self.settingsWindow.isVisible || !self.captureSummary) return;
+ if(!self.settingsWindow.isVisible || !self.cardValue) return;
  int speed=-1,product=hd_device_find(&speed);
- NSString *card=product==0x76?(speed>=0 && speed<HD_SPEED_SUPER?@"HD60 S revision 4, connected at USB 2.0 speed (too slow)":@"HD60 S revision 4, connected"):product>0?[NSString stringWithFormat:@"HD60 S older revision (product %04x), connected. Untested: it may not work",product]:@"No HD60 S found on USB";
- NSString *signal=self.chips.hidden?[NSString stringWithFormat:@"Signal: %@",self.badge.stringValue.lowercaseString]
-  :[NSString stringWithFormat:@"Signal: %@ at %@, %@",self.sizeChip.stringValue,self.rateChip.stringValue,self.audioChip.stringValue];
- self.captureSummary.stringValue=[NSString stringWithFormat:@"%@\n%@",card,signal];
+ BOOL slow=product>0 && speed>=0 && speed<HD_SPEED_SUPER;
+ self.cardValue.stringValue=product==0x76?@"HD60 S, revision 4":product>0?[NSString stringWithFormat:@"HD60 S, older revision %04x. Untested: it may not work",product]:@"Not found on USB";
+ self.linkValue.stringValue=product<=0||speed<0?@"None":slow?@"USB 2.0 · 480 Mb/s, needs USB 3":@"USB 3";
+ self.linkValue.textColor=slow?hex(HD_AMBER):hex(HD_TEXT);
+ self.signalValue.stringValue=self.chips.hidden?self.badge.stringValue:[NSString stringWithFormat:@"%@ at %@, %@",self.sizeChip.stringValue,self.rateChip.stringValue,self.audioChip.stringValue];
+ self.slowLinkBanner.hidden=!slow;
 }
 static NSTextField *settingsNote(NSString *text) {
- NSTextField *note=label(text,11,NSFontWeightRegular,NSColor.tertiaryLabelColor);
+ NSTextField *note=label(text,12,NSFontWeightRegular,hex(HD_MUTE));
  // The width a pane actually lays this out at, so the height the pane reports
  // is the height the text really needs and the last line is not cut off.
  note.preferredMaxLayoutWidth=SETTINGS_WIDTH-2*SETTINGS_INSET;
  return note;
 }
+/* One setting: its name in a fixed column, its control beside it, a rule under. */
+static NSView *settingsRow(NSString *name,NSView *control) {
+ NSTextField *title=label(name,13,NSFontWeightRegular,hex(HD_TEXT));
+ [title.widthAnchor constraintEqualToConstant:150].active=YES;
+ if([control isKindOfClass:NSSegmentedControl.class]) ((NSSegmentedControl *)control).selectedSegmentBezelColor=hex(HD_LINE);
+ NSStackView *row=[NSStackView stackViewWithViews:@[title,control]];
+ row.spacing=12;row.alignment=NSLayoutAttributeCenterY;row.edgeInsets=NSEdgeInsetsMake(12,0,12,0);
+ NSView *rule=[[NSView alloc] init];rule.wantsLayer=YES;rule.layer.backgroundColor=hex(HD_LINE).CGColor;
+ [row addSubview:rule];rule.translatesAutoresizingMaskIntoConstraints=NO;
+ [NSLayoutConstraint activateConstraints:@[[row.widthAnchor constraintEqualToConstant:SETTINGS_WIDTH-2*SETTINGS_INSET],[rule.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],[rule.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],[rule.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],[rule.heightAnchor constraintEqualToConstant:1]]];
+ return row;
+}
+static NSButton *settingsCheck(NSString *caption,id target,SEL action,BOOL on) {
+ NSButton *box=[NSButton checkboxWithTitle:caption target:target action:action];
+ box.state=on?NSControlStateValueOn:NSControlStateValueOff;box.contentTintColor=hex(HD_AMBER);
+ // The tint also colours the title, and the accent is for the box alone.
+ box.attributedTitle=[[NSAttributedString alloc] initWithString:caption attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:hex(HD_MUTE)}];
+ return box;
+}
 - (NSViewController *)paneTitled:(NSString *)title symbol:(NSString *)symbol rows:(NSArray<NSView *> *)rows {
- NSStackView *pane=[NSStackView stackViewWithViews:rows];
+ NSTextField *heading=label(title,24,NSFontWeightBold,hex(HD_TEXT));
+ NSStackView *pane=[NSStackView stackViewWithViews:[@[heading] arrayByAddingObjectsFromArray:rows]];
  pane.orientation=NSUserInterfaceLayoutOrientationVertical;pane.alignment=NSLayoutAttributeLeading;
- pane.spacing=12;pane.edgeInsets=NSEdgeInsetsMake(22,SETTINGS_INSET,22,SETTINGS_INSET);
+ pane.spacing=0;pane.edgeInsets=NSEdgeInsetsMake(36,SETTINGS_INSET,24,SETTINGS_INSET);
+ [pane setCustomSpacing:10 afterView:heading];
+ if(rows.count>1) [pane setCustomSpacing:14 afterView:rows[rows.count-2]];
  NSViewController *controller=[[NSViewController alloc] init];
  controller.view=pane;controller.title=title;
  // Each pane is only as tall as its own rows, so the window is not mostly empty.
@@ -508,87 +626,108 @@ static NSTextField *settingsNote(NSString *text) {
 }
 - (NSViewController *)buildAudioPane {
  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
- NSButton *play=[NSButton checkboxWithTitle:@"Play this capture through the Mac" target:self action:@selector(monitorChanged:)];
- play.state=atomic_load(&monitor)?NSControlStateValueOn:NSControlStateValueOff;
+ NSButton *play=settingsCheck(@"",self,@selector(monitorChanged:),atomic_load(&monitor));
+ play.accessibilityLabel=@"Play through Mac";
  double gain=[defaults doubleForKey:@"audioGain"];
  self.gainSlider=[NSSlider sliderWithValue:gain minValue:-30 maxValue:6 target:self action:@selector(gainChanged:)];
- self.gainReadout=label([NSString stringWithFormat:@"%+.1f dB",gain],12,NSFontWeightRegular,NSColor.secondaryLabelColor);
- self.gainReadout.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+ self.gainSlider.trackFillColor=hex(HD_AMBER);self.gainSlider.accessibilityLabel=@"Gain";
+ self.gainReadout=label([NSString stringWithFormat:@"%+.1f dB",gain],13,NSFontWeightMedium,hex(HD_TEXT));
+ self.gainReadout.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];
  [self.gainReadout.widthAnchor constraintEqualToConstant:62].active=YES;self.gainReadout.alignment=NSTextAlignmentRight;
  [self.gainSlider.widthAnchor constraintEqualToConstant:220].active=YES;
- NSStackView *gainRow=[NSStackView stackViewWithViews:@[label(@"Gain",12,NSFontWeightRegular,NSColor.labelColor),self.gainSlider,self.gainReadout]];
+ NSStackView *gainRow=[NSStackView stackViewWithViews:@[self.gainSlider,self.gainReadout]];
  gainRow.spacing=10;gainRow.alignment=NSLayoutAttributeCenterY;
- NSButton *mute=[NSButton checkboxWithTitle:@"Mute playback (the recording keeps its sound)" target:self action:@selector(muteChanged:)];
- mute.state=atomic_load(&muted)?NSControlStateValueOn:NSControlStateValueOff;
- NSButton *limiter=[NSButton checkboxWithTitle:@"Hold peaks under −1 dBFS" target:self action:@selector(limiterChanged:)];
- limiter.state=atomic_load(&limiterOn)?NSControlStateValueOn:NSControlStateValueOff;
- self.peakReadout=label(@"Peak: none",11,NSFontWeightRegular,NSColor.tertiaryLabelColor);
- self.peakReadout.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
- return [self paneTitled:@"Audio" symbol:@"speaker.wave.2" rows:@[play,gainRow,mute,limiter,self.peakReadout,
+ NSButton *mute=settingsCheck(@"The recording keeps its sound",self,@selector(muteChanged:),atomic_load(&muted));
+ NSButton *limiter=settingsCheck(@"Hold peaks under -1 dBFS",self,@selector(limiterChanged:),atomic_load(&limiterOn));
+ self.settingsMeter=[[HDMeter alloc] init];self.settingsMeter.accessibilityLabel=@"Input peak level";
+ self.peakReadout=label(@"Peak: none",12,NSFontWeightRegular,hex(HD_MUTE));
+ self.peakReadout.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+ NSStackView *peakRow=[NSStackView stackViewWithViews:@[self.settingsMeter,self.peakReadout]];
+ peakRow.spacing=12;peakRow.alignment=NSLayoutAttributeCenterY;
+ return [self paneTitled:@"Audio" symbol:@"speaker.wave.2" rows:@[settingsRow(@"Play through Mac",play),settingsRow(@"Gain",gainRow),settingsRow(@"Mute playback",mute),settingsRow(@"Limiter",limiter),settingsRow(@"Input peak",peakRow),
   settingsNote(@"Gain is applied before the meter reading above, to playback, and to recordings.")]];
 }
 - (NSViewController *)buildVideoPane {
  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
  NSSegmentedControl *fit=[NSSegmentedControl segmentedControlWithLabels:@[@"Fit",@"Fill",@"Stretch"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(fitChanged:)];
  fit.selectedSegment=[defaults integerForKey:@"previewFit"];
- NSStackView *fitRow=[NSStackView stackViewWithViews:@[label(@"Picture",12,NSFontWeightRegular,NSColor.labelColor),fit]];
- fitRow.spacing=10;fitRow.alignment=NSLayoutAttributeCenterY;
  NSSegmentedControl *aspect=[NSSegmentedControl segmentedControlWithLabels:@[@"Auto",@"4:3",@"16:9"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(aspectChanged:)];
  aspect.selectedSegment=[defaults integerForKey:@"displayAspect"];
- NSStackView *aspectRow=[NSStackView stackViewWithViews:@[label(@"Aspect ratio",12,NSFontWeightRegular,NSColor.labelColor),aspect]];
- aspectRow.spacing=10;aspectRow.alignment=NSLayoutAttributeCenterY;
- NSButton *keepBar=[NSButton checkboxWithTitle:@"Keep the control bar on screen in full screen" target:self action:@selector(overlayAlwaysChanged:)];
- keepBar.state=[defaults boolForKey:@"overlayAlwaysVisible"]?NSControlStateValueOn:NSControlStateValueOff;
- return [self paneTitled:@"Video" symbol:@"rectangle.on.rectangle" rows:@[fitRow,aspectRow,keepBar,
+ NSButton *keepBar=settingsCheck(@"Keep the control bar on screen",self,@selector(overlayAlwaysChanged:),[defaults boolForKey:@"overlayAlwaysVisible"]);
+ return [self paneTitled:@"Video" symbol:@"rectangle.on.rectangle" rows:@[settingsRow(@"Picture",fit),settingsRow(@"Aspect ratio",aspect),settingsRow(@"Full screen",keepBar),
   settingsNote(@"Auto displays SD video as 4:3. Select 16:9 for anamorphic widescreen. Fit preserves that shape, Fill crops, and Stretch fills the window. Aspect ratio applies to preview.")]];
 }
 - (NSViewController *)buildRecordingPane {
  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
- self.recordingFolderLabel=label([self recordingsFolder].path,11,NSFontWeightRegular,NSColor.secondaryLabelColor);
+ self.recordingFolderLabel=label([self recordingsFolder].path,13,NSFontWeightMedium,hex(HD_TEXT));
  self.recordingFolderLabel.lineBreakMode=NSLineBreakByTruncatingMiddle;
- [self.recordingFolderLabel.widthAnchor constraintEqualToConstant:230].active=YES;
+ [self.recordingFolderLabel.widthAnchor constraintEqualToConstant:152].active=YES;
  NSButton *change=[NSButton buttonWithTitle:@"Change…" target:self action:@selector(chooseRecordingFolder:)];
  NSButton *reveal=[NSButton buttonWithTitle:@"Show" target:self action:@selector(showRecordings:)];
  NSStackView *folderRow=[NSStackView stackViewWithViews:@[self.recordingFolderLabel,change,reveal]];
  folderRow.spacing=8;folderRow.alignment=NSLayoutAttributeCenterY;
  NSSegmentedControl *quality=[NSSegmentedControl segmentedControlWithLabels:@[@"Standard",@"High"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(qualityChanged:)];
  quality.selectedSegment=[defaults integerForKey:@"recordQuality"];
- NSStackView *qualityRow=[NSStackView stackViewWithViews:@[label(@"Quality",12,NSFontWeightRegular,NSColor.labelColor),quality]];
- qualityRow.spacing=10;qualityRow.alignment=NSLayoutAttributeCenterY;
- return [self paneTitled:@"Recording" symbol:@"record.circle" rows:@[label(@"Save movies to",12,NSFontWeightRegular,NSColor.labelColor),folderRow,qualityRow,
+ return [self paneTitled:@"Recording" symbol:@"record.circle" rows:@[settingsRow(@"Save movies to",folderRow),settingsRow(@"Quality",quality),
   settingsNote(@"H.264 and AAC in a QuickTime movie, at the input's own resolution and frame rate, through the Apple silicon encoder. High roughly doubles the bitrate, and the setting applies to the next recording.")]];
 }
 - (NSViewController *)buildCapturePane {
- self.captureSummary=label(@"Checking the card…",12,NSFontWeightRegular,NSColor.labelColor);
- self.captureSummary.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
- self.captureSummary.preferredMaxLayoutWidth=SETTINGS_WIDTH-2*SETTINGS_INSET;
+ self.cardValue=label(@"Checking the card…",13,NSFontWeightMedium,hex(HD_TEXT));
+ self.linkValue=label(@"",13,NSFontWeightMedium,hex(HD_TEXT));
+ self.signalValue=label(@"",13,NSFontWeightMedium,hex(HD_TEXT));
+ for(NSTextField *value in @[self.cardValue,self.linkValue,self.signalValue]) { value.font=[NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightMedium];value.preferredMaxLayoutWidth=SETTINGS_WIDTH-2*SETTINGS_INSET-162; }
+ NSTextField *warning=label(@"Connected at USB 2.0 speed, which can't carry the card's video. Use a port on the Mac and a cable rated for USB 3.0 (5 Gb/s).",13,NSFontWeightRegular,hex(HD_TEXT));
+ warning.preferredMaxLayoutWidth=SETTINGS_WIDTH-2*SETTINGS_INSET-24;
+ NSStackView *banner=[NSStackView stackViewWithViews:@[warning]];
+ banner.edgeInsets=NSEdgeInsetsMake(10,12,10,12);banner.wantsLayer=YES;banner.layer.cornerRadius=6;
+ banner.layer.backgroundColor=[hex(HD_AMBER) colorWithAlphaComponent:.2].CGColor;
+ // Left showing while the pane is measured, so the window has room for it;
+ // refreshCaptureSummary hides it before the window is seen.
+ self.slowLinkBanner=banner;
  NSButton *obs=[NSButton buttonWithTitle:@"Update the source in OBS now" target:self action:@selector(addSourceToOBS:)];
- return [self paneTitled:@"Capture" symbol:@"cable.connector" rows:@[self.captureSummary,obs,
+ return [self paneTitled:@"Device" symbol:@"cable.connector" rows:@[banner,settingsRow(@"Card",self.cardValue),settingsRow(@"USB link",self.linkValue),settingsRow(@"Signal",self.signalValue),settingsRow(@"OBS source",obs),
   settingsNote(@"One bundled service owns the card and is the driver, so this app and the OBS source both receive from it. When this app updates, OBS shows a short gap while the new driver takes over, then carries on; it is never closed.")]];
+}
+- (void)selectPane:(NSButton *)sender {
+ [self.settingsPanes enumerateObjectsUsingBlock:^(NSView *pane,NSUInteger i,BOOL *halt) { (void)halt;pane.hidden=(NSInteger)i!=sender.tag; }];
+ for(NSButton *tab in self.settingsTabs) {
+  BOOL on=tab==sender;
+  NSMutableParagraphStyle *inset=[[NSMutableParagraphStyle alloc] init];inset.firstLineHeadIndent=inset.headIndent=12;
+  tab.attributedTitle=[[NSAttributedString alloc] initWithString:tab.title attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:on?NSFontWeightSemibold:NSFontWeightRegular],NSForegroundColorAttributeName:on?hex(HD_TEXT):hex(HD_MUTE),NSParagraphStyleAttributeName:inset}];
+  tab.layer.backgroundColor=on?hex(HD_PLATE_UP).CGColor:NSColor.clearColor.CGColor;
+ }
 }
 - (void)showSettings:(id)sender {
  (void)sender;
  [self showOverlay];
  if(!self.settingsWindow) {
-  NSTabViewController *tabs=[[NSTabViewController alloc] init];
-  tabs.tabStyle=NSTabViewControllerTabStyleToolbar;
   NSArray<NSViewController *> *panes=@[[self buildAudioPane],[self buildVideoPane],[self buildRecordingPane],[self buildCapturePane]];
   // The window takes its height once and keeps it, so every pane is given the
   // tallest pane's height: otherwise the longest note is cut off, and the
   // window would jump about on each tab if it did resize.
   CGFloat tallest=0;
   for(NSViewController *pane in panes) tallest=fmax(tallest,pane.preferredContentSize.height);
-  for(NSViewController *pane in panes) {
-   pane.preferredContentSize=NSMakeSize(SETTINGS_WIDTH,tallest);
-   [tabs addChildViewController:pane];
-   NSImage *image=[NSImage imageWithSystemSymbolName:pane.representedObject accessibilityDescription:pane.title];
-   if(image) [tabs tabViewItemForViewController:pane].image=image;
-  }
-  tabs.selectedTabViewItemIndex=0;
-  NSWindow *window=[HDSettingsWindow windowWithContentViewController:tabs];
+  NSWindow *window=[[HDSettingsWindow alloc] initWithContentRect:NSMakeRect(0,0,SETTINGS_RAIL+SETTINGS_WIDTH,tallest) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+  window.titlebarAppearsTransparent=YES;window.titleVisibility=NSWindowTitleHidden;
   window.title=@"HD60 S Capture Settings";
   window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
   window.releasedWhenClosed=NO;
+  NSView *root=window.contentView;root.wantsLayer=YES;root.layer.backgroundColor=hex(HD_BG).CGColor;
+  NSMutableArray<NSButton *> *tabs=[NSMutableArray array];NSMutableArray<NSView *> *views=[NSMutableArray array];
+  for(NSViewController *pane in panes) {
+   NSButton *tab=[NSButton buttonWithTitle:pane.title target:self action:@selector(selectPane:)];
+   tab.bordered=NO;tab.tag=(NSInteger)tabs.count;tab.wantsLayer=YES;tab.layer.cornerRadius=5;
+   [tab.widthAnchor constraintEqualToConstant:SETTINGS_RAIL-18].active=YES;[tab.heightAnchor constraintEqualToConstant:30].active=YES;
+   [tabs addObject:tab];
+   [root addSubview:pane.view];pane.view.translatesAutoresizingMaskIntoConstraints=NO;[views addObject:pane.view];
+   [NSLayoutConstraint activateConstraints:@[[pane.view.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:SETTINGS_RAIL],[pane.view.topAnchor constraintEqualToAnchor:root.topAnchor],[pane.view.widthAnchor constraintEqualToConstant:SETTINGS_WIDTH]]];
+  }
+  NSStackView *rail=[NSStackView stackViewWithViews:tabs];
+  rail.orientation=NSUserInterfaceLayoutOrientationVertical;rail.spacing=2;
+  [root addSubview:rail];rail.translatesAutoresizingMaskIntoConstraints=NO;
+  [NSLayoutConstraint activateConstraints:@[[rail.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:10],[rail.topAnchor constraintEqualToAnchor:root.topAnchor constant:38]]];
+  self.settingsTabs=tabs;self.settingsPanes=views;
+  [self selectPane:tabs[0]];
   [window center];
   self.settingsWindow=window;
  }
@@ -696,7 +835,7 @@ static NSTextField *settingsNote(NSString *text) {
 - (void)updateModeLine {
  BOOL noteLives=self.note && self.noteUntil && self.noteUntil.timeIntervalSinceNow>0;
  self.mode.stringValue=noteLives?self.note:(self.statusHint?:cardLine());
- self.mode.textColor=noteLives&&self.noteIsError?NSColor.systemRedColor:NSColor.secondaryLabelColor;
+ self.mode.textColor=noteLives&&self.noteIsError?hex(HD_RED):hex(HD_MUTE);
 }
 - (void)tick:(NSTimer *)timer {
  (void)timer;[self updateModeLine];[self refreshCaptureSummary];
@@ -719,7 +858,7 @@ static NSTextField *settingsNote(NSString *text) {
  float peak=atomic_exchange(&meterPeak,0.0f);
  // Instant attack, ~1.5 s visual decay, so brief transients stay readable.
  self.meterLevel=peak>self.meterLevel?peak:fmaxf(0,self.meterLevel-.035f);
- self.meter.doubleValue=self.meterLevel;
+ self.meter.doubleValue=self.meterLevel;self.settingsMeter.doubleValue=self.meterLevel;
  if(atomic_load(&recording) && self.recordingStart) {
   NSString *text=elapsedText(-self.recordingStart.timeIntervalSinceNow);
   if(![self.elapsed.stringValue isEqualToString:text]) self.elapsed.stringValue=text;
@@ -739,7 +878,7 @@ static NSTextField *settingsNote(NSString *text) {
  NSString *key=[NSString stringWithFormat:@"%d|%@|%u|%u",(int)status,title,w,h];
  if([key isEqualToString:self.statusKey]) return;
  self.shownStatus=status;self.shownTitle=title;self.shownDetail=detail;
- uint8_t *bytes=hd_status_frame_text(w,h,status,title.UTF8String,detail.UTF8String);
+ uint8_t *bytes=status==HD_ERROR && hd_slow_link()?hd_slow_link_frame(w,h):hd_status_frame_text(w,h,status,title.UTF8String,detail.UTF8String);
  if(!bytes) return;
  CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
  CGContextRef cg=CGBitmapContextCreate(bytes,w,h,8,w*4,rgb,kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little);
@@ -754,13 +893,14 @@ static NSTextField *settingsNote(NSString *text) {
  if(self.paused || self.closing) return;
  if(value==HD_LIVE) return; // Only a delivered frame removes the placeholder.
  self.picture.contents=nil;self.placeholder.hidden=NO;self.lastFrame=nil;
- NSArray *titles=@[@"No capture card",@"Starting up",@"No signal",@"Live",@"Card already in use",@"Capture stopped"];
- [self showStatus:value title:titles[value] detail:detail];
- self.badge.stringValue=value==HD_NO_SIGNAL?@"No signal":value==HD_DISCONNECTED?@"Disconnected":value==HD_BUSY?@"In use":value==HD_ERROR?@"Error":@"Connecting";
- NSColor *tint=value==HD_DISCONNECTED?NSColor.secondaryLabelColor:value==HD_ERROR?NSColor.systemRedColor:NSColor.systemOrangeColor;
- self.badgeDot.layer.backgroundColor=tint.CGColor;self.badge.textColor=value==HD_DISCONNECTED?NSColor.secondaryLabelColor:NSColor.whiteColor;
+ BOOL slow=value==HD_ERROR && hd_slow_link();
+ NSArray *titles=@[@"Connect your HD60 S",@"Starting up",@"Waiting for a picture",@"Live",@"Card already in use",slow?@"Plugged in at USB 2.0 speed":@"Capture stopped"];
+ [self showStatus:value title:titles[value] detail:value==HD_DISCONNECTED?nil:detail];
+ NSString *badgeText=slow?@"Link too slow":value==HD_NO_SIGNAL?@"No signal":value==HD_DISCONNECTED?@"Not connected":value==HD_BUSY?@"In use":value==HD_ERROR?@"Stopped":@"Connecting";
+ [self setBadge:badgeText tint:value==HD_ERROR&&!slow?hex(HD_RED):value==HD_INITIALIZING?hex(HD_MUTE):hex(HD_AMBER)];
+ [self setRecordAvailable:NO];
  self.chips.hidden=YES;
- self.statusHint=value==HD_NO_SIGNAL?@"Connected, waiting for an HDMI source":cardLine();
+ self.statusHint=cardLine();
  [self updateModeLine];
  pthread_mutex_lock(&audioLock);audioCount=0;audioRead=audioWrite=0;pthread_mutex_unlock(&audioLock);
 }
@@ -785,49 +925,25 @@ static NSTextField *settingsNote(NSString *text) {
   self.picture.contents=nil;self.placeholder.hidden=NO;
   // The card really is released while paused, so the chain shows idle, not held.
   [self showStatus:HD_INITIALIZING title:@"Capture paused" detail:@"Resume to preview here. OBS and other apps keep receiving video and audio."];
-  self.badge.stringValue=@"PAUSED";self.badge.textColor=NSColor.secondaryLabelColor;self.badgeDot.layer.backgroundColor=NSColor.tertiaryLabelColor.CGColor;
+  [self setBadge:@"Paused" tint:hex(HD_MUTE)];[self setRecordAvailable:NO];self.chips.hidden=YES;
   pthread_mutex_lock(&audioLock);audioCount=0;pthread_mutex_unlock(&audioLock);
  }
 }
 - (void)toggleFullScreen:(id)sender { (void)sender;[self.window toggleFullScreen:nil]; }
-// Preview insets are 36 horizontally and 114 vertically, including the header.
-- (NSSize)windowWillResize:(NSWindow *)window toSize:(NSSize)size {
- if(haveLiveMode && ![self isFullScreen]) {
-  CGFloat overhead=window.frame.size.height-self.preview.bounds.size.height;
-  size.height=(size.width-36)/hd_display_aspect(liveMode.width,liveMode.height,(int)[NSUserDefaults.standardUserDefaults integerForKey:@"displayAspect"])+overhead;
- }
- return size;
-}
-- (void)fitWindowToInput {
- if(!haveLiveMode || [self isFullScreen]) return;
- [self.window.contentView layoutSubtreeIfNeeded];
- NSRect frame=self.window.frame;
- NSSize size=[self windowWillResize:self.window toSize:frame.size];
- NSRect visible=self.window.screen.visibleFrame;
- if(size.height>visible.size.height) {
-  CGFloat overhead=frame.size.height-self.preview.bounds.size.height;
-  size.height=visible.size.height;
-  size.width=(size.height-overhead)*hd_display_aspect(liveMode.width,liveMode.height,(int)[NSUserDefaults.standardUserDefaults integerForKey:@"displayAspect"])+36;
- }
- frame.origin.y+=frame.size.height-size.height;frame.size=size;
- [self.window setFrame:frame display:YES];
- [self.window.contentView layoutSubtreeIfNeeded];
- [self layoutPicture];
-}
+/* The window is the user's: its size never follows the input, and layoutPicture
+ * fits the picture inside whatever shape it has. */
+- (void)fillScreen:(id)sender { (void)sender;if(![self isFullScreen]) [self.window zoom:nil]; }
+- (void)windowDidResize:(NSNotification *)notification { (void)notification;[self layoutPicture]; }
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
  (void)notification;
- self.header.hidden=YES;
- [NSLayoutConstraint deactivateConstraints:self.windowedLayout];[NSLayoutConstraint activateConstraints:self.fullScreenLayout];
- self.preview.layer.cornerRadius=0;self.preview.layer.borderWidth=0;
+ self.topStrip.hidden=YES;self.previewTop.constant=0;
  setSymbol(self.fullScreenButton,@"arrow.down.right.and.arrow.up.left",@"Exit full screen");
  [self showOverlay];
 }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
  (void)notification;
- self.header.hidden=NO;
- [NSLayoutConstraint deactivateConstraints:self.fullScreenLayout];[NSLayoutConstraint activateConstraints:self.windowedLayout];
- self.preview.layer.cornerRadius=12;self.preview.layer.borderWidth=1;
- [self fitWindowToInput];
+ self.topStrip.hidden=NO;self.previewTop.constant=self.stripHeight;
+ [self layoutPicture];
  setSymbol(self.fullScreenButton,@"arrow.up.left.and.arrow.down.right",@"Full screen");
  [self showOverlay];
 }
@@ -945,8 +1061,9 @@ static NSString *elapsedText(NSTimeInterval seconds) {
  self.recordingURL=url;self.recordingStart=[NSDate date];
  atomic_store(&recording,true);
  setSymbol(self.recordButton,@"stop.fill",@"Stop recording");
- self.recordButton.contentTintColor=NSColor.systemRedColor;
- self.elapsed.hidden=NO;self.elapsed.stringValue=@"00:00";
+ self.recordGroup.layer.backgroundColor=hex(HD_REC).CGColor;
+ self.elapsed.stringValue=@"00:00";[self setRecordAvailable:YES];
+ [self setBadge:@"Recording" tint:hex(HD_RED)];
  [self showNote:[NSString stringWithFormat:@"Recording to %@",url.lastPathComponent] error:NO];
 }
 - (void)stopRecording:(NSString *)reason completion:(void (^)(void))done {
@@ -960,9 +1077,9 @@ static NSString *elapsedText(NSTimeInterval seconds) {
  pthread_mutex_unlock(&writerLock);
 
  NSURL *url=self.recordingURL;
- setSymbol(self.recordButton,@"record.circle",@"Record");
- self.recordButton.contentTintColor=NSColor.whiteColor;
- self.elapsed.hidden=YES;
+ setSymbol(self.recordButton,@"circle.fill",@"Record");
+ self.recordGroup.layer.backgroundColor=hex(HD_PLATE_UP).CGColor;
+ self.elapsed.stringValue=@"Record";[self setRecordAvailable:self.lastFrame!=nil];
  if(!writer || writer.status!=AVAssetWriterStatusWriting || !started) {
   [writer cancelWriting];
   if(!self.closing) [self recordingFailed:reason?:@"no frames were written"];

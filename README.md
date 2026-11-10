@@ -24,7 +24,7 @@ Both can use the card at the same time, because one small background service
 owns the card and hands frames to each of them.
 
 <p align="center">
-  <img src="docs/images/app-preview-0.4.24.png" width="800" alt="HD60 S Capture showing a Wii's HOME menu, with the input's resolution, Progressive scan label, frame rate and audio format in the top right and the control bar over the picture">
+  <img src="docs/images/app-preview-0.4.26.png" width="800" alt="HD60 S Capture showing a Wii game's title screen, with the input's resolution, Progressive scan label, frame rate and audio format in the top bar and the control module over the picture">
 </p>
 
 > **Made with AI.** The app, the USB driver, the OBS source and this README were
@@ -96,7 +96,9 @@ OBS plugins folder. No password is needed and no system setting is changed.
 
 The control bar over the picture has three groups: record and its timer; pause,
 sound on or off and the input level; settings and full screen. Double-click the
-picture for full screen, and press Escape to leave it.
+picture or the top bar to fill the screen without entering full screen, and
+again to go back. **View → Fill Screen** does the same. The window can be any
+size, and the picture fits inside it. Press Escape to leave full screen.
 
 Settings (in the app menu, the slider icon in the bar, or **Command-comma**) has four sections:
 
@@ -105,12 +107,13 @@ Settings (in the app menu, the slider icon in the bar, or **Command-comma**) has
 | **Audio** | Play the capture through this Mac, gain, mute playback, the −1 dBFS peak limiter, and a live peak reading. |
 | **Video** | How the picture fills the window (fit, fill or stretch), preview aspect ratio (Auto, 4:3 or 16:9), and whether the control bar stays visible in full screen. |
 | **Recording** | Where movies are saved (`~/Movies/HD60 S Capture/` by default) and the quality, standard or high. |
-| **Capture** | What the card and the signal are doing right now, and a button to update the OBS source. |
+| **Device** | What the card and the signal are doing right now, and a button to update the OBS source. |
 
 <p align="center">
-  <img src="docs/images/audio-settings-0.4.24.png" width="420" alt="Audio settings">
-  <img src="docs/images/video-settings-0.4.24.png" width="420" alt="Video settings with Fit, Fill and Stretch plus Auto, 4:3 and 16:9 aspect controls">
-  <img src="docs/images/capture-settings-0.4.24.png" width="420" alt="Capture settings, showing the card connected and a 720 × 480 signal at 59.94 fps">
+  <img src="docs/images/audio-settings-0.4.26.png" width="420" alt="Audio settings">
+  <img src="docs/images/video-settings-0.4.26.png" width="420" alt="Video settings with Fit, Fill and Stretch plus Auto, 4:3 and 16:9 aspect controls">
+  <img src="docs/images/device-settings-0.4.26.png" width="420" alt="Device settings, showing the card connected and a 720 × 480 signal at 59.94 fps">
+  <img src="docs/images/about-0.4.26.png" width="420" alt="About window with the app icon, version, and Check for Updates and Source Code buttons">
 </p>
 
 Auto aspect ratio displays 720- or 1440-sample SD inputs as 4:3. Choose 16:9
