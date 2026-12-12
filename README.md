@@ -9,6 +9,12 @@
   <a href="https://github.com/koels/hd60s-capture/releases/latest">Download the latest release</a>
 </p>
 
+> [!IMPORTANT]
+> **On 0.4.27 or older? Download [0.4.28](https://github.com/koels/hd60s-capture/releases/tag/v0.4.28) by hand once.**
+> The key that signs updates was lost and replaced, so older copies turn down the
+> automatic update. Quit the app, replace it in Applications with the new download,
+> and open it once. From 0.4.28 on, automatic updates work as before.
+
 ---
 
 The Elgato HD60 S is a USB 3 capture card: HDMI in from a console, video and
