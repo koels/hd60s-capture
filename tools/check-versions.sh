@@ -4,7 +4,10 @@
 cd "$(dirname "$0")/.."
 want=$(cat VERSION)
 build=$(awk -F. '{printf "%d",$1*10000+$2*100+$3}' VERSION)
-root=/tmp/hd60s-$(id -u)
+# The service's directory: /tmp/hd60s-<uid>, or the per-user temporary folder
+# when that name was unusable (see hd_shared_paths in src/shared-internal.h).
+root=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)hd60s
+[ -d "$root" ] || root=/tmp/hd60s-$(id -u)
 plist() { [ -f "$1" ] && /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1" 2>/dev/null || echo missing; }
 # The installed copy is what users run and what updates replace; a fresh build
 # is only checked when nothing is installed.

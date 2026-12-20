@@ -31,6 +31,9 @@ this shared service and may still contend for USB ownership.
   memory-mapped file. File type, owner, permissions, version and size are checked.
   No network port is opened. Other processes under the same user account can
   participate; this is not a boundary against malicious code running as that user.
+  If another account has already taken the `/tmp` name, the per-user temporary
+  folder (`getconf DARWIN_USER_TEMP_DIR`) holds an `hd60s` directory instead,
+  and is preferred from then on so every client agrees on one place.
 - A service lock prevents duplicate USB owners. Up to 32 consumer leases are
   supported; stale/dead leases are reclaimed. Readers keep independent cursors.
 - Three video buffers avoid overwriting the current published/read-held buffer.

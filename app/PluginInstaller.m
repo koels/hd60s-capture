@@ -43,9 +43,17 @@ void HDSyncOBSPlugin(NSWindow *parent,BOOL announceNoop) {
  }
  NSString *shipped=versionOf(bundled),*present=versionOf(installed);
  BOOL already=[files fileExistsAtPath:installed];
- if(already && shipped && present && [shipped isEqualToString:present]) {
+ // Only ever forward. OBS's own updater can install a newer source from the
+ // newest app, and opening an older copy of this app must not undo that.
+ NSComparisonResult order=already && shipped && present?[shipped compare:present options:NSNumericSearch]:NSOrderedDescending;
+ if(order==NSOrderedSame) {
   if(announceNoop) report(parent,@"The OBS source is already current",
    [NSString stringWithFormat:@"OBS has version %@, the same one this app ships.",present],NO);
+  return;
+ }
+ if(order==NSOrderedAscending) {
+  if(announceNoop) report(parent,@"OBS has a newer source",
+   [NSString stringWithFormat:@"OBS has version %@, newer than the %@ this app ships, so it was left as it is.",present,shipped],NO);
   return;
  }
  NSError *error=nil;
@@ -53,12 +61,22 @@ void HDSyncOBSPlugin(NSWindow *parent,BOOL announceNoop) {
        withIntermediateDirectories:YES attributes:nil error:&error]) {
   report(parent,@"Could not create the plugins folder",error.localizedDescription,YES);return;
  }
- if(already && ![files removeItemAtPath:installed error:&error]) {
-  report(parent,@"Could not replace the existing source",error.localizedDescription,YES);return;
- }
- if(![files copyItemAtPath:bundled toPath:installed error:&error]) {
+ // Copied beside the old one, then exchanged with it in one step, so a failed
+ // copy leaves OBS its working source rather than none. Not ".new": OBS's own
+ // updater stages under that name and the two may run at once.
+ NSString *staging=[installed stringByAppendingString:@".installing"];
+ [files removeItemAtPath:staging error:nil];
+ if(![files copyItemAtPath:bundled toPath:staging error:&error]) {
+  [files removeItemAtPath:staging error:nil];
   report(parent,@"Could not install the source",error.localizedDescription,YES);return;
  }
+ int moved=already?renamex_np(staging.fileSystemRepresentation,installed.fileSystemRepresentation,RENAME_SWAP)
+                  :rename(staging.fileSystemRepresentation,installed.fileSystemRepresentation);
+ if(moved) {
+  NSString *why=@(strerror(errno));[files removeItemAtPath:staging error:nil];
+  report(parent,already?@"Could not replace the existing source":@"Could not install the source",why,YES);return;
+ }
+ if(already) [files removeItemAtPath:staging error:nil]; // Now the previous version.
  // OBS is left alone. The driver lives in the service, which the new app has
  // already taken over, so OBS shows a short gap and carries on with the fix;
  // the copied file is only the thin client, which OBS reads at its next start.

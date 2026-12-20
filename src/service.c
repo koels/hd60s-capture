@@ -34,7 +34,11 @@ static void video(void *ctx,const uint8_t *data,const hd_mode *mode,uint64_t tim
 static void audio(void *ctx,const uint8_t *data,size_t bytes,unsigned rate,uint64_t timestamp) {
  (void)ctx;if(bytes>HD_SHARED_PCM || bytes%4)return;
  uint64_t sequence=atomic_load(&shared->audio_serial)+1;hd_shared_pcm *block=&shared->audio[sequence%HD_SHARED_AUDIO];
- atomic_store_explicit(&block->serial,0,memory_order_seq_cst);
+ atomic_store_explicit(&block->serial,0,memory_order_relaxed);
+ /* Seqlock writer: the fence keeps the block's new contents from becoming
+  * visible before its serial reads 0. A store alone, even seq_cst, lets later
+  * plain stores move ahead of it on Apple silicon. */
+ atomic_thread_fence(memory_order_release);
  block->timestamp=timestamp;block->bytes=(uint32_t)bytes;block->rate=rate;memcpy(block->data,data,bytes);
  atomic_store_explicit(&block->serial,sequence,memory_order_release);atomic_store_explicit(&shared->audio_serial,sequence,memory_order_release);
 }
@@ -79,6 +83,10 @@ int main(int argc,char **argv) {
    if(pid>0) {
     if(hd_shared_age(now,atomic_load(&lease->heartbeat))>3000000000ULL && (kill(pid,0) || hd_shared_age(now,atomic_load(&lease->heartbeat))>10000000000ULL)) { int expected=pid;atomic_compare_exchange_strong(&lease->pid,&expected,0); }
     else clients++;
+   } else if(pid<0) {
+    /* A client holds -pid only for the instant it fills in a lease it has
+     * claimed. One that died in that instant would keep the slot forever. */
+    if(kill(-pid,0) && errno==ESRCH) { int expected=pid;atomic_compare_exchange_strong(&lease->pid,&expected,0); }
    }
   }
   atomic_store(&shared->active_clients,clients);

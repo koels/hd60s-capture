@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <removefile.h>
+#include <pwd.h>
 extern char **environ;
 static void report(const hd_callbacks *cb,unsigned status) { if(cb->status)cb->status(cb->context,status,hd_shared_status_text(status)); }
 static int run_launchctl(char *const arguments[]) {
@@ -42,7 +43,7 @@ static unsigned bundle_build(const char *dir) {
  unsigned build=0,major=0,minor=0,patch=0;char text[32];
  CFTypeRef version=CFGetTypeID(plist)==CFDictionaryGetTypeID()?CFDictionaryGetValue(plist,CFSTR("CFBundleVersion")):NULL;
  if(version && CFGetTypeID(version)==CFStringGetTypeID() && CFStringGetCString(version,text,sizeof text,kCFStringEncodingUTF8)
-    && sscanf(text,"%u.%u.%u",&major,&minor,&patch)==3) build=major*10000+minor*100+patch;
+    && sscanf(text,"%u.%u.%u",&major,&minor,&patch)==3 && minor<100 && patch<100) build=major*10000+minor*100+patch;
  CFRelease(plist);return build;
 }
 static void consider(const char *dir,char *best,size_t capacity,unsigned *best_build) {
@@ -51,10 +52,26 @@ static void consider(const char *dir,char *best,size_t capacity,unsigned *best_b
  unsigned build=bundle_build(dir);
  if(build>*best_build && strlen(path)<capacity) { *best_build=build;strcpy(best,path); }
 }
+/* LaunchServices lists every copy of the app it has ever seen: one in Downloads,
+ * on a USB drive, in a mounted disk image, in the Trash, a build folder. The
+ * newest of them would otherwise be run by OBS unasked and copied into OBS's
+ * plugins folder, and nothing about an ad-hoc signed bundle says who made it.
+ * So only a copy installed in /Applications or ~/Applications is believed. The
+ * path is resolved first, so a symlink placed there cannot point elsewhere;
+ * resolved receives it. */
+static bool installed_app(CFURLRef url,char resolved[PATH_MAX]) {
+ char path[PATH_MAX];
+ if(!CFURLGetFileSystemRepresentation(url,true,(UInt8 *)path,sizeof path) || !realpath(path,resolved))return false;
+ if(!strncmp(resolved,"/Applications/",14))return true;
+ struct passwd entry,*found=NULL;char buffer[4096],home[PATH_MAX];
+ if(getpwuid_r(getuid(),&entry,buffer,sizeof buffer,&found) || !found || !found->pw_dir || !realpath(found->pw_dir,home))return false;
+ size_t length=strlen(home);
+ return !strncmp(resolved,home,length) && !strncmp(resolved+length,"/Applications/",14);
+}
 /* The service is the driver. OBS loads this client once and keeps it until it
  * restarts, so if it could only start the copy it shipped with, an updated app
  * would need OBS restarted to deliver a driver fix. Instead every client starts
- * the newest service installed anywhere, its own or the app's, and an app
+ * the newest service it can trust, its own or an installed app's, and an app
  * update reaches OBS as a short gap in the picture rather than a restart. */
 static unsigned newest_service(char *best,size_t capacity) {
  unsigned best_build=0;
@@ -65,10 +82,10 @@ static unsigned newest_service(char *best,size_t capacity) {
  CFArrayRef apps=LSCopyApplicationURLsForBundleIdentifier(CFSTR("local.hd60s.capture"),NULL);
  if(apps) {
   for(CFIndex i=0;i<CFArrayGetCount(apps);i++) {
-   char dir[PATH_MAX];
-   if(CFURLGetFileSystemRepresentation(CFArrayGetValueAtIndex(apps,i),true,(UInt8 *)dir,sizeof dir-20)) {
-    strcat(dir,"/Contents/MacOS");consider(dir,best,capacity,&best_build);
-   }
+   char app[PATH_MAX],dir[PATH_MAX];
+   if(!installed_app(CFArrayGetValueAtIndex(apps,i),app))continue;
+   if(snprintf(dir,sizeof dir,"%s/Contents/MacOS",app)>=(int)sizeof dir)continue;
+   consider(dir,best,capacity,&best_build);
   }
   CFRelease(apps);
  }
@@ -84,11 +101,19 @@ static int start_service(const char *root) {
  snprintf(plist,sizeof plist,"%s/launch-%u.plist",root,build);
  snprintf(logfile,sizeof logfile,"%s/service.log",root);
  snprintf(label,sizeof label,"local.hd60s.capture-service.%u",build);
- struct stat st;
- if(lstat(cached,&st)) {
-  if(errno!=ENOENT)return -1;
-  if(copyfile(executable,cached,NULL,COPYFILE_ALL|COPYFILE_EXCL) && errno!=EEXIST)return -1;
-  if(chmod(cached,0700))return -1;
+ /* The cached copy is trusted only while it matches its source: copyfile keeps
+  * size and modification time, so a copy cut short by a full disk or a crash,
+  * or a rebuild that kept the same VERSION, no longer matches and is replaced.
+  * The copy is made under a private name and renamed into place, so nothing
+  * ever starts a half-written binary, and a running service keeps its file. */
+ struct stat st,source;
+ if(stat(executable,&source))return -1;
+ bool current=!lstat(cached,&st) && S_ISREG(st.st_mode) && st.st_size==source.st_size
+  && st.st_mtimespec.tv_sec==source.st_mtimespec.tv_sec && st.st_mtimespec.tv_nsec==source.st_mtimespec.tv_nsec;
+ if(!current) {
+  char staging[240];snprintf(staging,sizeof staging,"%s.%d",cached,getpid());
+  unlink(staging);
+  if(copyfile(executable,staging,NULL,COPYFILE_ALL|COPYFILE_EXCL) || chmod(staging,0700) || rename(staging,cached)) { unlink(staging);return -1; }
  }
  if(lstat(cached,&st)||!S_ISREG(st.st_mode)||st.st_uid!=getuid()||(st.st_mode&077)||access(cached,X_OK))return -1;
  int fd=open(plist,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,0600);
@@ -270,15 +295,16 @@ int hd_shared_capture(const hd_callbacks *cb,const atomic_bool *stop,double seco
  free(pixels);return frames?0:-1;
 }
 
-/* The newest installed copy of the app, by bundle version. */
+/* The newest installed copy of the app, by bundle version: only copies in
+ * /Applications or ~/Applications, as installed_app explains. */
 static unsigned newest_app(char *best,size_t capacity) {
  unsigned best_build=0;
  CFArrayRef apps=LSCopyApplicationURLsForBundleIdentifier(CFSTR("local.hd60s.capture"),NULL);
  if(!apps)return 0;
  for(CFIndex i=0;i<CFArrayGetCount(apps);i++) {
   char app[PATH_MAX],macos[PATH_MAX];
-  if(!CFURLGetFileSystemRepresentation(CFArrayGetValueAtIndex(apps,i),true,(UInt8 *)app,sizeof app))continue;
-  snprintf(macos,sizeof macos,"%s/Contents/MacOS",app);
+  if(!installed_app(CFArrayGetValueAtIndex(apps,i),app))continue;
+  if(snprintf(macos,sizeof macos,"%s/Contents/MacOS",app)>=(int)sizeof macos)continue;
   unsigned build=bundle_build(macos);
   if(build>best_build && strlen(app)<capacity) { best_build=build;strcpy(best,app); }
  }
@@ -291,23 +317,29 @@ static int run_and_wait(const char *program,const char *argument) {
  return 0;
 }
 /* Swaps this plugin's bundle for the app's newer copy. OBS keeps running the
- * one it loaded, which stays valid after the rename; the new one is read at
- * OBS's next start. Only a copy in the user's own plugins folder is replaced. */
+ * one it loaded, which stays valid after the swap; the new one is read at
+ * OBS's next start. Only a copy in the user's own plugins folder is replaced.
+ * Newer means newer than what is on disk, not than what this process loaded:
+ * after one swap the loaded build stays old until OBS restarts, and comparing
+ * against it copied the same bundle over again every three hours. */
 static void refresh_plugin(const char *app) {
  Dl_info info;char self[PATH_MAX];
  if(!dladdr((void *)hd_shared_capture,&info) || !info.dli_fname || !realpath(info.dli_fname,self))return;
  for(int up=0;up<3;up++) { char *slash=strrchr(self,'/');if(!slash)return;*slash=0; } // .../hd60s-native.plugin
  if(!strstr(self,"/Library/Application Support/obs-studio/plugins/"))return;
- char source[PATH_MAX],fresh[PATH_MAX],stale[PATH_MAX];
+ char source[PATH_MAX],fresh[PATH_MAX],probe[PATH_MAX],installed[PATH_MAX];
  snprintf(source,sizeof source,"%s/Contents/Resources/hd60s-native.plugin",app);
- snprintf(fresh,sizeof fresh,"%s.new",self);snprintf(stale,sizeof stale,"%s.old",self);
- char probe[PATH_MAX];snprintf(probe,sizeof probe,"%s/Contents/MacOS",source);
- if(bundle_build(probe)<=HD_SHARED_BUILD)return;
- removefile(fresh,NULL,REMOVEFILE_RECURSIVE);removefile(stale,NULL,REMOVEFILE_RECURSIVE);
- if(copyfile(source,fresh,NULL,COPYFILE_ALL|COPYFILE_RECURSIVE))return;
- if(rename(self,stale))return;
- if(rename(fresh,self)) { rename(stale,self);return; }
- removefile(stale,NULL,REMOVEFILE_RECURSIVE);
+ snprintf(fresh,sizeof fresh,"%s.new",self);
+ snprintf(probe,sizeof probe,"%s/Contents/MacOS",source);
+ snprintf(installed,sizeof installed,"%s/Contents/MacOS",self);
+ unsigned on_disk=bundle_build(installed);
+ if(on_disk<HD_SHARED_BUILD)on_disk=HD_SHARED_BUILD;
+ if(bundle_build(probe)<=on_disk)return;
+ removefile(fresh,NULL,REMOVEFILE_RECURSIVE);
+ if(copyfile(source,fresh,NULL,COPYFILE_ALL|COPYFILE_RECURSIVE)) { removefile(fresh,NULL,REMOVEFILE_RECURSIVE);return; }
+ // One atomic exchange, so OBS starting at any moment finds a whole plugin.
+ if(renamex_np(fresh,self,RENAME_SWAP)) { removefile(fresh,NULL,REMOVEFILE_RECURSIVE);return; }
+ removefile(fresh,NULL,REMOVEFILE_RECURSIVE); // Now the previous bundle.
 }
 static void *update_thread(void *unused) {
  (void)unused;

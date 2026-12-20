@@ -4,7 +4,12 @@ CC = clang
 # become HD_SHARED_BUILD, which is what a client compares against a running
 # service. Editing either by hand is what let a stale service keep the card.
 VERSION := $(shell cat VERSION)
-BUILD := $(shell awk -F. '{printf "%d",$$1*10000+$$2*100+$$3}' VERSION)
+BUILD := $(shell awk -F. 'NF==3 && $$2<100 && $$3<100 {printf "%d",$$1*10000+$$2*100+$$3}' VERSION)
+# Two digits each for minor and patch, or 0.4.100 would pack to the same build
+# as 0.5.0 and the service handover could not tell them apart.
+ifeq ($(BUILD),)
+$(error VERSION must be major.minor.patch with minor and patch below 100)
+endif
 VERSIONFLAG = -DHD_SHARED_BUILD=$(BUILD)
 CFLAGS = -std=c11 -O2 -Wall -Wextra $(VERSIONFLAG)
 TESTFLAGS = -std=c11 -O1 -g -Wall -Wextra $(VERSIONFLAG) -fsanitize=address,undefined
@@ -40,15 +45,20 @@ build/test-parser: tests/parser.c src/capture.c src/device.c src/capture.h
 build/test-processing: tests/processing.c src/processing.h
 	mkdir -p build
 	$(CC) $(TESTFLAGS) tests/processing.c -o $@
-build/test-scaler: tests/scaler.c src/display-aspect.h
+build/test-scaler: tests/scaler.c src/display-aspect.h packaging/obsconfig.h
+	mkdir -p build/include
+	cp packaging/obsconfig.h build/include/
 	$(CC) $(CFLAGS) tests/scaler.c -I$(OBS_SRC)/libobs -I$(SIMDE_SRC) -Ibuild/include -F"$(OBS_APP)/Contents/Frameworks" -framework libobs -Wl,-rpath,"$(OBS_APP)/Contents/Frameworks" -o $@
 test-video: build/test-scaler
 	./build/test-scaler
 build/test-status-frame: tests/status-frame.c src/status-frame.c src/status-frame.h src/capture.h
+	mkdir -p build
 	$(CC) $(TESTFLAGS) tests/status-frame.c src/status-frame.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework ImageIO -o $@
 build/test-service-identity: tests/service-identity.c src/shared-internal.h src/capture.h
+	mkdir -p build
 	$(CC) $(TESTFLAGS) tests/service-identity.c -o $@
 build/test-display-aspect: tests/display-aspect.c src/display-aspect.h
+	mkdir -p build
 	$(CC) $(TESTFLAGS) tests/display-aspect.c -o $@
 
 test: build/test-display-aspect build/test-parser build/test-processing build/test-status-frame build/test-service-identity
@@ -130,6 +140,7 @@ build/hd60s-service: src/service.c src/shared-internal.h src/capture.c src/devic
 
 .PHONY: test-shared
 build/test-shared-probe: tests/shared-probe.c src/shared-client.c src/shared.h src/shared-internal.h
+	mkdir -p build
 	$(CC) $(TESTFLAGS) tests/shared-probe.c src/shared-client.c $(FRAMEWORKS) -o $@
 test-shared: service build/test-shared-probe
 	python3 tools/test-shared.py

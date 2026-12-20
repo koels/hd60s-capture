@@ -414,7 +414,11 @@ static void *captureWorker(void *ctx) {
  self.updater=[[SPUStandardUpdaterController alloc] initWithStartingUpdater:NO updaterDelegate:self userDriverDelegate:nil];
  // Checked at every launch as well as on Sparkle's three-hour schedule: the
  // app is opened to capture something, and that is when an old driver hurts.
- if([self updateFeed].length) { [self.updater startUpdater];[self.updater.updater checkForUpdatesInBackground]; }
+ // Only while automatic checks are on, so turning them off is respected.
+ if([self updateFeed].length) {
+  [self.updater startUpdater];
+  if(self.updater.updater.automaticallyChecksForUpdates) [self.updater.updater checkForUpdatesInBackground];
+ }
  [self buildMenu];
  [self applyFit:(int)[defaults integerForKey:@"previewFit"]];
  [self.window center];[self.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
@@ -773,12 +777,13 @@ static NSButton *settingsCheck(NSString *caption,id target,SEL action,BOOL on) {
 - (BOOL)obsIsRunning { return [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.obsproject.obs-studio"].count>0; }
 /* Quitting is the only way a running binary picks up a new one, for this app and
  * for the OBS plugin alike, so the relaunch is handed to a detached shell that
- * outlives both of us. */
+ * outlives both of us. The bundle path reaches the shell as $1, never as script
+ * text: a folder name holding a quote, $(...) or a backtick stays a name. */
 - (void)relaunchApps:(BOOL)withOBS {
- NSString *script=[NSString stringWithFormat:@"sleep 2; /usr/bin/open %@\"%@\"",
-  withOBS?@"-b com.obsproject.obs-studio; sleep 1; /usr/bin/open ":@"",NSBundle.mainBundle.bundlePath];
+ NSString *script=withOBS?@"sleep 2; /usr/bin/open -b com.obsproject.obs-studio; sleep 1; exec /usr/bin/open \"$1\""
+                         :@"sleep 2; exec /usr/bin/open \"$1\"";
  NSTask *task=[[NSTask alloc] init];
- task.executableURL=[NSURL fileURLWithPath:@"/bin/sh"];task.arguments=@[@"-c",script];
+ task.executableURL=[NSURL fileURLWithPath:@"/bin/sh"];task.arguments=@[@"-c",script,@"sh",NSBundle.mainBundle.bundlePath];
  NSError *error=nil;
  if(![task launchAndReturnError:&error]) { [self showNote:[NSString stringWithFormat:@"Could not relaunch: %@",error.localizedDescription] error:YES];return; }
  if(withOBS) for(NSRunningApplication *obs in [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.obsproject.obs-studio"]) [obs terminate];
@@ -1180,7 +1185,14 @@ static NSString *elapsedText(NSTimeInterval seconds) {
  self.updater=[[SPUUpdater alloc] initWithHostBundle:bundle applicationBundle:bundle userDriver:driver delegate:self];
  NSError *error=nil;
  if(![self.updater startUpdater:&error]) { fprintf(stderr,"[HD60 S updater] %s\n",error.localizedDescription.UTF8String);[NSApp terminate:nil];return; }
- self.updater.automaticallyDownloadsUpdates=YES;
+ // Both settings are the user's, read and never written here: Sparkle stores
+ // them in the app's defaults, so setting one would also overrule the choice
+ // for the app itself. The default comes from SUAutomaticallyUpdate in the
+ // Info.plist. With either off, this cycle could only wait for a person who
+ // is not there, so there is nothing to do.
+ if(!self.updater.automaticallyChecksForUpdates || !self.updater.automaticallyDownloadsUpdates) {
+  fprintf(stderr,"[HD60 S updater] automatic updates are off; leaving it to the app\n");[NSApp terminate:nil];return;
+ }
  [self.updater checkForUpdatesInBackground];
  // Nothing can be shown from here, so anything that waits on a person would
  // wait forever. Give the cycle a generous bound and leave.

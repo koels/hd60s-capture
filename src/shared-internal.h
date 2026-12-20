@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 #define HD_SHARED_MAGIC 0x4844363053484152ULL
 #define HD_SHARED_VERSION 1
 /* Which build of the service code this is, as one number: 0.4.6 is 406. The
@@ -50,16 +52,40 @@ typedef struct {
  hd_shared_frame frames[3];
  hd_shared_pcm audio[HD_SHARED_AUDIO];
 } hd_shared_map;
+/* A directory only this user can enter: made if missing, refused if anything
+ * else (another owner, a symlink, a file, loose permissions) holds the name. */
+static inline int hd_private_dir(const char *path) {
+ if(mkdir(path,0700) && errno!=EEXIST)return -1;
+ struct stat st;if(lstat(path,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=getuid()||(st.st_mode&077))return -1;
+ return 0;
+}
+/* The IPC directory has always been /tmp/hd60s-<uid>, and every released client
+ * and service looks only there, so it stays the first choice. But /tmp is shared
+ * by every account on the Mac: another user can create that name first, the
+ * ownership check refuses it, and capture would never start. Then the per-user
+ * temporary folder is used instead, which no other account can write. Once
+ * that fallback exists it wins, so current clients and the service keep
+ * agreeing on one directory even if the /tmp name is freed again later. */
 static inline int hd_shared_paths(char *root,size_t capacity) {
  const char *test=getenv("HD60S_TEST_NAMESPACE");
  if(test && *test) {
   if(strlen(test)>32)return -1;
   for(const char *p=test;*p;p++)if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='-'))return -1;
  }
- snprintf(root,capacity,"/tmp/hd60s-%u%s%s",getuid(),test&&*test?"-":"",test&&*test?test:"");
- if(mkdir(root,0700) && access(root,F_OK))return -1;
- struct stat st;if(lstat(root,&st)||!S_ISDIR(st.st_mode)||st.st_uid!=getuid()||(st.st_mode&077))return -1;
- return 0;
+ const char *dash=test&&*test?"-":"",*name=test&&*test?test:"";
+ char legacy[64],fallback[PATH_MAX]="",user[PATH_MAX];
+ snprintf(legacy,sizeof legacy,"/tmp/hd60s-%u%s%s",getuid(),dash,name);
+ size_t got=confstr(_CS_DARWIN_USER_TEMP_DIR,user,sizeof user);
+ if(got>1 && got<=sizeof user) {
+  size_t end=strlen(user);
+  if(snprintf(fallback,sizeof fallback,"%s%shd60s%s%s",user,user[end-1]=='/'?"":"/",dash,name)>=(int)sizeof fallback)fallback[0]=0;
+ }
+ struct stat st;const char *chosen=NULL;
+ if(*fallback && !lstat(fallback,&st)) { if(hd_private_dir(fallback))return -1;chosen=fallback; }
+ else if(!hd_private_dir(legacy))chosen=legacy;
+ else if(*fallback && !hd_private_dir(fallback))chosen=fallback;
+ if(!chosen || strlen(chosen)>=capacity)return -1;
+ strcpy(root,chosen);return 0;
 }
 /* The running service's build and pid, in a file whose format never changes,
  * so a future client can always read what an older one wrote. Written before

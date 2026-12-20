@@ -208,7 +208,9 @@ Console ──HDMI──▶ HD60 S ──USB 3──▶ hd60s-service ──shar
 
 `hd60s-service` is the driver. It is the only process that opens the card: it
 initializes it, reads the USB stream, splits it into frames and audio, and
-publishes them in shared memory under `/tmp/hd60s-<uid>/`. The app and the OBS
+publishes them in shared memory under `/tmp/hd60s-<uid>/` (or `hd60s` in your
+per-user temporary folder, `getconf DARWIN_USER_TEMP_DIR`, if another account
+has taken that name in `/tmp`). The app and the OBS
 source are clients that read from it, so pausing or closing one never
 interrupts the other. Whichever client starts first launches the service, and
 it exits about 20 seconds after the last client leaves.
@@ -270,7 +272,7 @@ python3 tools/preview.py build/frame.yuy2 build/frame.png --width 720 --height 4
 
 Close the app and OBS first: the direct capture tool needs the card to itself.
 Run these from a normal Terminal, since a sandboxed shell can block USB access.
-The service logs to `/tmp/hd60s-<uid>/service.log`; the OBS source logs under
+The service logs to `service.log` in that same folder; the OBS source logs under
 `~/Library/Application Support/obs-studio/logs` with the prefix
 `[HD60 S Native]`.
 
